@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_binary(
+    name = "dns_bench",
+    o3 = True,
+    proofs = ["proofs/Lib.antt"],
+    deps = [
+        "@rattle//library/std",
+        "//:rattle_dns",
+    ],
+)

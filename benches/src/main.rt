@@ -1,0 +1,305 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Reproducible O3 single-threaded benchmarks for rattle-dns (ns/op and packets/s).
+
+use std::time::Instant;
+use rattle_dns::{name, wire};
+
+#[partial]
+#[unconfined]
+fn report_op(label: &str, iters: u64, nanos: u128, pkt_bytes: usize, sink: u64) {
+    let ns_x10 = if iters > 0 && nanos < 1_000_000_000_000_000 {
+        (nanos * 10) / (iters as u128)
+    } else {
+        0
+    };
+    let pkt_per_sec = if nanos > 0 && nanos < 1_000_000_000_000_000 {
+        ((iters as u128) * 1_000_000_000) / nanos
+    } else {
+        0
+    };
+    let mpps_x100 = pkt_per_sec / 10_000;
+    println!(
+        "{:<32} {:>6}.{} ns/op   {:>6}.{:02} Mpkt/s   ({:>3} B, sink={})",
+        label,
+        ns_x10 / 10,
+        ns_x10 % 10,
+        mpps_x100 / 100,
+        mpps_x100 % 100,
+        pkt_bytes,
+        sink & 0xff
+    );
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    // 1. Standard EDNS0 A query packet (www.example.com, 44 bytes)
+    let qname = b"\x03www\x07example\x03com\x00";
+    let mut query_pkt = [0u8; 64];
+    let qhdr = wire::Header {
+        id: 0x1337,
+        flags: wire::Header::build_flags(false, 0, false, false, true, false, true, false, wire::RCODE_NOERROR),
+        qdcount: 1,
+        ancount: 0,
+        nscount: 0,
+        arcount: 1,
+    };
+    let mut qp = match wire::encode_header(&qhdr, &mut query_pkt) { Ok(p) => p, Err(_) => 0 };
+    qp = match wire::encode_question(qname, wire::TYPE_A, wire::CLASS_IN, &mut query_pkt, qp) { Ok(p) => p, Err(_) => 0 };
+    qp = match wire::encode_rr_opt(1232, 0, 0, wire::EDNS_FLAG_DO, b"", &mut query_pkt, qp) { Ok(p) => p, Err(_) => 0 };
+    assert!(qp == 44);
+    assert!(wire::validate_packet(&query_pkt[0..qp]).is_ok());
+
+    // 2. Typical compressed DNS response: Question + CNAME + 2x A + 1x AAAA + EDNS0 (118 bytes)
+    // Header (12): id=0xABCD, flags=0x8180, qd=1, an=4, ns=0, ar=1
+    // 12..33: \x03www\x07example\x03com\x00 + A + IN
+    // 33..51: ptr(12) CNAME IN ttl=300 rdlen=6 \x03cdn\xC0\x10
+    // 51..67: ptr(45) A IN ttl=60 rdlen=4 93.184.216.34
+    // 67..83: ptr(45) A IN ttl=60 rdlen=4 93.184.216.35
+    // 83..111: ptr(45) AAAA IN ttl=60 rdlen=16 2606:2800:220:1:248:1893:25c8:1946
+    // 111..122: OPT root udp=1232 do=1 rdlen=0
+    let comp_resp: [u8; 122] = [
+        0xAB, 0xCD, 0x81, 0x80, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01,
+        3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+        0x00, 0x01, 0x00, 0x01,
+        0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x06,
+        3, b'c', b'd', b'n', 0xC0, 0x10,
+        0xC0, 0x2D, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+        93, 184, 216, 34,
+        0xC0, 0x2D, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+        93, 184, 216, 35,
+        0xC0, 0x2D, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x10,
+        0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01,
+        0x02, 0x48, 0x18, 0x93, 0x25, 0xC8, 0x19, 0x46,
+        0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+    ];
+    assert!(wire::validate_packet(&comp_resp).is_ok());
+
+    // 3. Complex multi-section response (MX + TXT + SRV + SOA + OPT)
+    let mut complex_pkt = [0u8; 512];
+    let chdr = wire::Header {
+        id: 0xBEEF,
+        flags: 0x8580,
+        qdcount: 1,
+        ancount: 3,
+        nscount: 1,
+        arcount: 1,
+    };
+    let domain = b"\x07example\x03com\x00";
+    let mail = b"\x04mail\x07example\x03com\x00";
+    let ns1 = b"\x03ns1\x07example\x03com\x00";
+    let rname = b"\x0aadmin-team\x07example\x03com\x00";
+    let mut cp = match wire::encode_header(&chdr, &mut complex_pkt) { Ok(p) => p, Err(_) => 0 };
+    cp = match wire::encode_question(domain, wire::TYPE_MX, wire::CLASS_IN, &mut complex_pkt, cp) { Ok(p) => p, Err(_) => 0 };
+    cp = match wire::encode_rr_mx(domain, wire::CLASS_IN, 3600, 10, mail, &mut complex_pkt, cp) { Ok(p) => p, Err(_) => 0 };
+    cp = match wire::encode_rr_txt(domain, wire::CLASS_IN, 300, b"v=spf1 include:_spf.example.com ~all", &mut complex_pkt, cp) { Ok(p) => p, Err(_) => 0 };
+    cp = match wire::encode_rr_srv(domain, wire::CLASS_IN, 60, 10, 5, 443, mail, &mut complex_pkt, cp) { Ok(p) => p, Err(_) => 0 };
+    cp = match wire::encode_rr_soa(domain, wire::CLASS_IN, 3600, ns1, rname, 2026122001, 7200, 900, 1209600, 300, &mut complex_pkt, cp) { Ok(p) => p, Err(_) => 0 };
+    cp = match wire::encode_rr_opt(4096, 0, 0, wire::EDNS_FLAG_DO, b"", &mut complex_pkt, cp) { Ok(p) => p, Err(_) => 0 };
+    assert!(wire::validate_packet(&complex_pkt[0..cp]).is_ok());
+
+    println!("=== rattle-dns O3 benchmarks (zero-allocation, single-threaded) ===");
+
+    // Bench 1: validate + parse EDNS0 query
+    {
+        let mut nbuf = [0u8; 255];
+        let mut w: u64 = 0;
+        while w < 50_000 {
+            let _ = wire::validate_packet(&query_pkt[0..qp]);
+            w += 1;
+        }
+        let iters: u64 = 3_000_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(s) = wire::validate_packet(&query_pkt[0..qp]) {
+                if let Ok((q, qlen)) = wire::parse_question(&query_pkt[0..qp], s.questions_start, &mut nbuf) {
+                    sink = sink.wrapping_add(q.qtype as u64).wrapping_add(qlen as u64);
+                }
+            }
+            i += 1;
+        }
+        report_op("parse_query [A + EDNS0]", iters, t0.elapsed().as_nanos(), qp, sink);
+    }
+
+    // Bench 2: validate + extract compressed response (CNAME + 2x A + AAAA + OPT)
+    {
+        let mut nbuf = [0u8; 255];
+        let mut tbuf = [0u8; 255];
+        let mut w: u64 = 0;
+        while w < 20_000 {
+            let _ = wire::validate_packet(&comp_resp);
+            w += 1;
+        }
+        let iters: u64 = 1_500_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(s) = wire::validate_packet(&comp_resp) {
+                let mut pos = s.answers_start;
+                let mut k: u16 = 0;
+                while k < s.header.ancount {
+                    if let Ok((rr, nlen)) = wire::parse_record_with_name(&comp_resp, pos, &mut nbuf) {
+                        sink = sink.wrapping_add(nlen as u64);
+                        if rr.rtype == wire::TYPE_A {
+                            if let Ok(ip) = wire::parse_rdata_a(&comp_resp, rr.rdata_offset, rr.rdlength as usize) {
+                                sink = sink.wrapping_add(ip[3] as u64);
+                            }
+                        } else if rr.rtype == wire::TYPE_AAAA {
+                            if let Ok(ip6) = wire::parse_rdata_aaaa(&comp_resp, rr.rdata_offset, rr.rdlength as usize) {
+                                sink = sink.wrapping_add(ip6[15] as u64);
+                            }
+                        } else if rr.rtype == wire::TYPE_CNAME {
+                            if let Ok(cl) = wire::parse_rdata_domain(&comp_resp, rr.rdata_offset, rr.rdlength as usize, &mut tbuf) {
+                                sink = sink.wrapping_add(cl as u64);
+                            }
+                        }
+                        pos = rr.next_pos;
+                    }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        report_op("parse_response [CNAME+2A+AAAA]", iters, t0.elapsed().as_nanos(), comp_resp.len(), sink);
+    }
+
+    // Bench 3: validate complex multi-section packet (MX+TXT+SRV+SOA+OPT)
+    {
+        let mut w: u64 = 0;
+        while w < 20_000 {
+            let _ = wire::validate_packet(&complex_pkt[0..cp]);
+            w += 1;
+        }
+        let iters: u64 = 1_500_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(s) = wire::validate_packet(&complex_pkt[0..cp]) {
+                sink = sink.wrapping_add(s.packet_end as u64).wrapping_add(s.edns_udp_size as u64);
+            }
+            i += 1;
+        }
+        report_op("validate_packet [MX+TXT+SRV+SOA]", iters, t0.elapsed().as_nanos(), cp, sink);
+    }
+
+    // Bench 4: decode 2-level compressed name
+    {
+        let mut out = [0u8; 255];
+        let mut w: u64 = 0;
+        while w < 50_000 {
+            let _ = name::decode_name(&comp_resp, 51, &mut out);
+            w += 1;
+        }
+        let iters: u64 = 5_000_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(d) = name::decode_name(&comp_resp, 51, &mut out) {
+                sink = sink.wrapping_add(d.wire_len as u64).wrapping_add(d.jumps as u64);
+            }
+            i += 1;
+        }
+        report_op("decode_name [2-hop compressed]", iters, t0.elapsed().as_nanos(), 17, sink);
+    }
+
+    // Bench 5: encode standard EDNS0 query
+    {
+        let mut out = [0u8; 128];
+        let mut w: u64 = 0;
+        while w < 50_000 {
+            let _ = wire::encode_header(&qhdr, &mut out);
+            w += 1;
+        }
+        let iters: u64 = 3_000_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            let h = wire::Header {
+                id: (i & 0xffff) as u16,
+                flags: qhdr.flags,
+                qdcount: 1,
+                ancount: 0,
+                nscount: 0,
+                arcount: 1,
+            };
+            if let Ok(p1) = wire::encode_header(&h, &mut out) {
+                if let Ok(p2) = wire::encode_question(qname, wire::TYPE_A, wire::CLASS_IN, &mut out, p1) {
+                    if let Ok(p3) = wire::encode_rr_opt(1232, 0, 0, wire::EDNS_FLAG_DO, b"", &mut out, p2) {
+                        sink = sink.wrapping_add(p3 as u64).wrapping_add(out[p3 - 1] as u64);
+                    }
+                }
+            }
+            i += 1;
+        }
+        report_op("encode_query [A + EDNS0]", iters, t0.elapsed().as_nanos(), qp, sink);
+    }
+
+    // Bench 6: encode DNS response (Header + Question + A + AAAA + EDNS0)
+    {
+        let mut out = [0u8; 256];
+        let rhdr = wire::Header {
+            id: 0x4242,
+            flags: 0x8180,
+            qdcount: 1,
+            ancount: 2,
+            nscount: 0,
+            arcount: 1,
+        };
+        let ip4: [u8; 4] = [93, 184, 216, 34];
+        let ip6: [u8; 16] = [
+            0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01,
+            0x02, 0x48, 0x18, 0x93, 0x25, 0xC8, 0x19, 0x46,
+        ];
+        let mut pkt_sz: usize = 0;
+        let mut w: u64 = 0;
+        while w < 50_000 {
+            if let Ok(p1) = wire::encode_header(&rhdr, &mut out) {
+                if let Ok(p2) = wire::encode_question(qname, wire::TYPE_A, wire::CLASS_IN, &mut out, p1) {
+                    if let Ok(p3) = wire::encode_rr_a(qname, wire::CLASS_IN, 300, &ip4, &mut out, p2) {
+                        if let Ok(p4) = wire::encode_rr_aaaa(qname, wire::CLASS_IN, 300, &ip6, &mut out, p3) {
+                            if let Ok(p5) = wire::encode_rr_opt(1232, 0, 0, wire::EDNS_FLAG_DO, b"", &mut out, p4) {
+                                pkt_sz = p5;
+                            }
+                        }
+                    }
+                }
+            }
+            w += 1;
+        }
+        let iters: u64 = 2_000_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            let h = wire::Header {
+                id: (i & 0xffff) as u16,
+                flags: 0x8180,
+                qdcount: 1,
+                ancount: 2,
+                nscount: 0,
+                arcount: 1,
+            };
+            if let Ok(p1) = wire::encode_header(&h, &mut out) {
+                if let Ok(p2) = wire::encode_question(qname, wire::TYPE_A, wire::CLASS_IN, &mut out, p1) {
+                    if let Ok(p3) = wire::encode_rr_a(qname, wire::CLASS_IN, 300, &ip4, &mut out, p2) {
+                        if let Ok(p4) = wire::encode_rr_aaaa(qname, wire::CLASS_IN, 300, &ip6, &mut out, p3) {
+                            if let Ok(p5) = wire::encode_rr_opt(1232, 0, 0, wire::EDNS_FLAG_DO, b"", &mut out, p4) {
+                                sink = sink.wrapping_add(p5 as u64).wrapping_add(out[p5 - 1] as u64);
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        report_op("encode_response [A+AAAA+EDNS0]", iters, t0.elapsed().as_nanos(), pkt_sz, sink);
+    }
+}
