@@ -1,0 +1,135 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation DNS wire-format parser, validator, and serializer
+//! (RFC 1035, RFC 3596 AAAA, RFC 2782 SRV, RFC 6891 EDNS0).
+
+pub use dns_name as name;
+pub use dns_wire as wire;
+
+#[test]
+#[partial]
+fn test_end_to_end_dns_query_and_compressed_response() {
+    // 1. Build a standard EDNS0 AAAA query from ASCII name text
+    let mut qname = [0u8; 255];
+    let qname_len = match name::encode_name_from_text(b"api.service.example.com", &mut qname, 0) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    let mut pkt = [0u8; 512];
+    let hdr = wire::Header {
+        id: 0x4242,
+        flags: wire::Header::build_flags(false, 0, false, false, true, false, true, false, wire::RCODE_NOERROR),
+        qdcount: 1,
+        ancount: 0,
+        nscount: 0,
+        arcount: 1,
+    };
+    let mut pos = match wire::encode_header(&hdr, &mut pkt) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    pos = match wire::encode_question(&qname[0..qname_len], wire::TYPE_AAAA, wire::CLASS_IN, &mut pkt, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    pos = match wire::encode_rr_opt(1232, 0, 0, wire::EDNS_FLAG_DO, b"", &mut pkt, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+
+    let sum = match wire::validate_packet(&pkt[0..pos]) {
+        Ok(s) => s,
+        Err(_) => {
+            assert!(false);
+            wire::PacketSummary {
+                header: hdr,
+                questions_start: 0,
+                answers_start: 0,
+                authorities_start: 0,
+                additionals_start: 0,
+                packet_end: 0,
+                has_edns0: false,
+                edns_udp_size: 0,
+            }
+        }
+    };
+    assert!(sum.header == hdr);
+    assert!(sum.has_edns0);
+    assert!(sum.edns_udp_size == 1232);
+
+    // 2. Decode question and verify round-trip back to ASCII text
+    let mut out_wire = [0u8; 255];
+    let (qref, wlen) = match wire::parse_question(&pkt[0..pos], sum.questions_start, &mut out_wire) {
+        Ok(v) => v,
+        Err(_) => {
+            assert!(false);
+            (wire::QuestionRef { name_offset: 0, qtype: 0, qclass: 0, next_pos: 0 }, 0)
+        }
+    };
+    assert!(qref.qtype == wire::TYPE_AAAA);
+    assert!(qref.qclass == wire::CLASS_IN);
+    let mut out_text = [0u8; 255];
+    let tlen = match name::decode_name_to_text(&out_wire[0..wlen], &mut out_text) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(&out_text[0..tlen] == b"api.service.example.com");
+
+    // 3. Hand-crafted compressed DNS response with CNAME + A using multi-level pointers
+    // Header (12 bytes): id=0xABCD, flags=0x8180, qd=1, an=2, ns=0, ar=0
+    // Offset 12: \x03www\x07example\x03com\x00 (17 bytes, ends at 29) + QTYPE=A + QCLASS=IN (ends at 33)
+    // Answer 1 (at 33): NAME=0xC0 0x0C (www.example.com), CNAME, IN, TTL=300, RDLEN=6, RDATA=\x03cdn\xC0\x10 (cdn.example.com)
+    // Answer 2 (at 51): NAME=0xC0 0x2D (cdn.example.com -> 2 hops!), A, IN, TTL=60, RDLEN=4, RDATA=93.184.216.34
+    let resp: [u8; 67] = [
+        0xAB, 0xCD, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+        0x00, 0x01, 0x00, 0x01,
+        0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x06,
+        3, b'c', b'd', b'n', 0xC0, 0x10,
+        0xC0, 0x2D, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+        93, 184, 216, 34,
+    ];
+    let rsum = match wire::validate_packet(&resp) {
+        Ok(s) => s,
+        Err(_) => {
+            assert!(false);
+            sum
+        }
+    };
+    assert!(rsum.answers_start == 33);
+    let (an1, _) = match wire::parse_record_with_name(&resp, rsum.answers_start, &mut out_wire) {
+        Ok(v) => v,
+        Err(_) => {
+            assert!(false);
+            (wire::RecordRef { name_offset: 0, rtype: 0, rclass: 0, ttl: 0, rdata_offset: 0, rdlength: 0, next_pos: 0 }, 0)
+        }
+    };
+    assert!(an1.rtype == wire::TYPE_CNAME);
+    let (an2, an2_nlen) = match wire::parse_record_with_name(&resp, an1.next_pos, &mut out_wire) {
+        Ok(v) => v,
+        Err(_) => {
+            assert!(false);
+            (an1, 0)
+        }
+    };
+    assert!(an2.rtype == wire::TYPE_A);
+    assert!(&out_wire[0..an2_nlen] == b"\x03cdn\x07example\x03com\x00");
+    let ip = wire::parse_rdata_a(&resp, an2.rdata_offset, an2.rdlength as usize);
+    assert!(ip == Ok([93, 184, 216, 34]));
+}
