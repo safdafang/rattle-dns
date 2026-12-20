@@ -1,0 +1,577 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Line-oriented O3 differential test oracle for rattle-dns over stdin/stdout.
+
+use std::io::{self, BufRead, Write};
+use std::string::String;
+use std::vec::Vec;
+
+use rattle_dns::{name, wire};
+
+#[partial]
+fn hex_val(b: u8) -> u8 {
+    if b >= b'0' && b <= b'9' {
+        b - b'0'
+    } else if b >= b'a' && b <= b'f' {
+        b - b'a' + 10
+    } else if b >= b'A' && b <= b'F' {
+        b - b'A' + 10
+    } else {
+        0
+    }
+}
+
+#[partial]
+fn decode_hex(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if s.len() == 1 && s[0] == b'-' {
+        return out;
+    }
+    let len = s.len();
+    let mut i: usize = 0;
+    while i < len && len - i >= 2 {
+        let hi = hex_val(s[i]);
+        let lo = hex_val(s[i + 1]);
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+#[partial]
+fn encode_hex(bytes: &[u8]) -> String {
+    if bytes.len() == 0 {
+        let mut dash = String::new();
+        dash.push('-');
+        return dash;
+    }
+    let hex_chars = b"0123456789abcdef";
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        out.push(hex_chars[((b >> 4) & 0x0f) as usize] as char);
+        out.push(hex_chars[(b & 0x0f) as usize] as char);
+        i += 1;
+    }
+    out
+}
+
+#[partial]
+fn parse_u32(s: &[u8]) -> u32 {
+    let mut acc: u32 = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b >= b'0' && b <= b'9' {
+            acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as u32);
+        }
+        i += 1;
+    }
+    acc
+}
+
+#[partial]
+fn parse_usize(s: &[u8]) -> usize {
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b >= b'0' && b <= b'9' {
+            acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as usize);
+        }
+        i += 1;
+    }
+    acc
+}
+
+#[partial]
+fn split_fields(line: &[u8]) -> Vec<Vec<u8>> {
+    let len = line.len();
+    let mut end = len;
+    while end > 0 && end <= len {
+        let c = line[end - 1];
+        if c == b'\n' || c == b'\r' || c == b' ' || c == b'\t' {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end > len {
+        end = len;
+    }
+    let mut fields = Vec::new();
+    let mut i: usize = 0;
+    while i < end {
+        while i < end && (line[i] == b' ' || line[i] == b'\t') {
+            i += 1;
+        }
+        let start = i;
+        while i < end && line[i] != b' ' && line[i] != b'\t' {
+            i += 1;
+        }
+        if i > start && i <= len {
+            let mut tok = Vec::new();
+            let mut k = start;
+            while k < i {
+                tok.push(line[k]);
+                k += 1;
+            }
+            fields.push(tok);
+        }
+    }
+    fields
+}
+
+#[partial]
+fn name_err_str(e: name::NameError) -> &'static str {
+    match e {
+        name::NameError::UnexpectedEof => "UnexpectedEof",
+        name::NameError::InvalidLabelType => "InvalidLabelType",
+        name::NameError::LabelTooLong => "LabelTooLong",
+        name::NameError::NameTooLong => "NameTooLong",
+        name::NameError::InvalidPointer => "InvalidPointer",
+        name::NameError::TooManyPointers => "TooManyPointers",
+        name::NameError::OutputTooSmall => "OutputTooSmall",
+        name::NameError::EmptyLabel => "EmptyLabel",
+        name::NameError::InvalidName => "InvalidName",
+    }
+}
+
+#[partial]
+fn wire_err_str(e: wire::WireError) -> &'static str {
+    match e {
+        wire::WireError::TruncatedHeader => "TruncatedHeader",
+        wire::WireError::UnexpectedEof => "UnexpectedEof",
+        wire::WireError::OutputTooSmall => "OutputTooSmall",
+        wire::WireError::InvalidLabelType => "InvalidLabelType",
+        wire::WireError::LabelTooLong => "LabelTooLong",
+        wire::WireError::NameTooLong => "NameTooLong",
+        wire::WireError::InvalidPointer => "InvalidPointer",
+        wire::WireError::TooManyPointers => "TooManyPointers",
+        wire::WireError::EmptyLabel => "EmptyLabel",
+        wire::WireError::InvalidName => "InvalidName",
+        wire::WireError::InvalidRdataLength => "InvalidRdataLength",
+        wire::WireError::InvalidOptName => "InvalidOptName",
+        wire::WireError::OptOutsideAdditional => "OptOutsideAdditional",
+        wire::WireError::DuplicateOptRecord => "DuplicateOptRecord",
+        wire::WireError::InvalidOptOption => "InvalidOptOption",
+        wire::WireError::InvalidTxtRecord => "InvalidTxtRecord",
+        wire::WireError::TrailingData => "TrailingData",
+    }
+}
+
+#[partial]
+#[unconfined]
+fn emit_record_section(
+    stdout: &mut io::Stdout,
+    sec_tag: &str,
+    pkt: &[u8],
+    start_pos: usize,
+    count: usize,
+) -> Result<usize, wire::WireError> {
+    let mut pos = start_pos;
+    let mut idx: usize = 0;
+    let mut nbuf = [0u8; 255];
+    let mut d1 = [0u8; 255];
+    let mut d2 = [0u8; 255];
+    let mut txt_buf = [0u8; 4096];
+
+    while idx < count {
+        let (rr, nlen) = match wire::parse_record_with_name(pkt, pos, &mut nbuf) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let nhex = encode_hex(&nbuf[0..nlen]);
+        let off = rr.rdata_offset;
+        let rdlen = rr.rdlength as usize;
+        let _ = write!(
+            stdout,
+            " {}:{}/{}/{}/{}/",
+            sec_tag, nhex, rr.rtype, rr.rclass, rr.ttl
+        );
+
+        if rr.rtype == wire::TYPE_A {
+            let ip = match wire::parse_rdata_a(pkt, off, rdlen) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(stdout, "A:{}", encode_hex(&ip));
+        } else if rr.rtype == wire::TYPE_AAAA {
+            let ip = match wire::parse_rdata_aaaa(pkt, off, rdlen) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(stdout, "AAAA:{}", encode_hex(&ip));
+        } else if rr.rtype == wire::TYPE_CNAME || rr.rtype == wire::TYPE_NS || rr.rtype == wire::TYPE_PTR {
+            let dl = match wire::parse_rdata_domain(pkt, off, rdlen, &mut d1) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(stdout, "DOM:{}", encode_hex(&d1[0..dl]));
+        } else if rr.rtype == wire::TYPE_MX {
+            let mx = match wire::parse_rdata_mx(pkt, off, rdlen, &mut d1) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(stdout, "MX:{},{}", mx.preference, encode_hex(&d1[0..mx.exchange_len]));
+        } else if rr.rtype == wire::TYPE_TXT {
+            let ts = match wire::parse_rdata_txt(pkt, off, rdlen, &mut txt_buf) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(
+                stdout,
+                "TXT:{},{}",
+                ts.chunk_count,
+                encode_hex(&txt_buf[0..ts.total_text_len])
+            );
+        } else if rr.rtype == wire::TYPE_SRV {
+            let srv = match wire::parse_rdata_srv(pkt, off, rdlen, &mut d1) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(
+                stdout,
+                "SRV:{},{},{},{}",
+                srv.priority,
+                srv.weight,
+                srv.port,
+                encode_hex(&d1[0..srv.target_len])
+            );
+        } else if rr.rtype == wire::TYPE_SOA {
+            let soa = match wire::parse_rdata_soa(pkt, off, rdlen, &mut d1, &mut d2) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(
+                stdout,
+                "SOA:{},{},{},{},{},{},{}",
+                encode_hex(&d1[0..soa.mname_len]),
+                encode_hex(&d2[0..soa.rname_len]),
+                soa.serial,
+                soa.refresh,
+                soa.retry,
+                soa.expire,
+                soa.minimum
+            );
+        } else if rr.rtype == wire::TYPE_OPT {
+            let opt = match wire::parse_opt_record(pkt, &rr) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let _ = write!(
+                stdout,
+                "OPT:{},{},{},{},{}",
+                opt.udp_payload_size, opt.ext_rcode, opt.version, opt.flags, opt.option_count
+            );
+            let rdata_end = off + rdlen;
+            let mut ocur = off;
+            while ocur < rdata_end {
+                let oref = match wire::parse_opt_option(pkt, ocur, rdata_end) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let odlen = oref.data_len as usize;
+                let _ = write!(
+                    stdout,
+                    ";{}={}",
+                    oref.code,
+                    encode_hex(&pkt[oref.data_offset..oref.data_offset + odlen])
+                );
+                ocur = oref.next_pos;
+            }
+        } else {
+            let _ = write!(stdout, "RAW:{}", encode_hex(&pkt[off..off + rdlen]));
+        }
+
+        pos = rr.next_pos;
+        idx += 1;
+    }
+    Ok(pos)
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut line = String::new();
+    let mut reader = stdin.lock();
+
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let fields = split_fields(line.as_bytes());
+        if fields.len() == 0 {
+            continue;
+        }
+        let cmd = fields[0].as_slice();
+
+        if cmd == b"QUIT" {
+            break;
+        } else if cmd == b"VALIDATE" && fields.len() >= 2 {
+            let pkt = decode_hex(fields[1].as_slice());
+            match wire::validate_packet(pkt.as_slice()) {
+                Ok(s) => {
+                    let edns_flag: u8 = if s.has_edns0 { 1 } else { 0 };
+                    let _ = writeln!(
+                        stdout,
+                        "OK {} {} {} {} {} {} {} {} {} {} {} {}",
+                        s.header.id,
+                        s.header.flags,
+                        s.header.qdcount,
+                        s.header.ancount,
+                        s.header.nscount,
+                        s.header.arcount,
+                        s.answers_start,
+                        s.authorities_start,
+                        s.additionals_start,
+                        s.packet_end,
+                        edns_flag,
+                        s.edns_udp_size
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(stdout, "ERR {}", wire_err_str(e));
+                }
+            }
+        } else if cmd == b"DECODE_NAME" && fields.len() >= 3 {
+            let off = parse_usize(fields[1].as_slice());
+            let pkt = decode_hex(fields[2].as_slice());
+            let mut out = [0u8; 255];
+            match name::decode_name(pkt.as_slice(), off, &mut out) {
+                Ok(d) => {
+                    let mut txt = [0u8; 255];
+                    let tlen = match name::decode_name_to_text(&out[0..d.wire_len], &mut txt) {
+                        Ok(l) => l,
+                        Err(_) => 0,
+                    };
+                    let _ = writeln!(
+                        stdout,
+                        "OK {} {} {} {}",
+                        d.next_pos,
+                        d.jumps,
+                        encode_hex(&out[0..d.wire_len]),
+                        encode_hex(&txt[0..tlen])
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(stdout, "ERR {}", name_err_str(e));
+                }
+            }
+        } else if cmd == b"ENCODE_TEXT_NAME" && fields.len() >= 2 {
+            let text = decode_hex(fields[1].as_slice());
+            let mut out = [0u8; 255];
+            match name::encode_name_from_text(text.as_slice(), &mut out, 0) {
+                Ok(wlen) => {
+                    let _ = writeln!(stdout, "OK {}", encode_hex(&out[0..wlen]));
+                }
+                Err(e) => {
+                    let _ = writeln!(stdout, "ERR {}", name_err_str(e));
+                }
+            }
+        } else if cmd == b"PARSE_FULL" && fields.len() >= 2 {
+            let pkt = decode_hex(fields[1].as_slice());
+            let s = match wire::validate_packet(pkt.as_slice()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(stdout, "ERR {}", wire_err_str(e));
+                    let _ = stdout.flush();
+                    continue;
+                }
+            };
+            let h = s.header;
+            let _ = write!(
+                stdout,
+                "OK H:{},{},{},{},{},{}",
+                h.id, h.flags, h.qdcount, h.ancount, h.nscount, h.arcount
+            );
+
+            let mut pos = s.questions_start;
+            let mut qi: usize = 0;
+            let mut qbuf = [0u8; 255];
+            let mut failed = false;
+            while qi < (h.qdcount as usize) {
+                match wire::parse_question(pkt.as_slice(), pos, &mut qbuf) {
+                    Ok((qref, qlen)) => {
+                        let _ = write!(
+                            stdout,
+                            " Q:{}/{}/{}",
+                            encode_hex(&qbuf[0..qlen]),
+                            qref.qtype,
+                            qref.qclass
+                        );
+                        pos = qref.next_pos;
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+                qi += 1;
+            }
+            if !failed {
+                if emit_record_section(&mut stdout, "AN", pkt.as_slice(), s.answers_start, h.ancount as usize).is_err() {
+                    failed = true;
+                }
+            }
+            if !failed {
+                if emit_record_section(&mut stdout, "NS", pkt.as_slice(), s.authorities_start, h.nscount as usize).is_err() {
+                    failed = true;
+                }
+            }
+            if !failed {
+                if emit_record_section(&mut stdout, "AR", pkt.as_slice(), s.additionals_start, h.arcount as usize).is_err() {
+                    failed = true;
+                }
+            }
+            if failed {
+                let _ = writeln!(stdout, " FAILED");
+            } else {
+                let _ = writeln!(stdout, "");
+            }
+        } else if cmd == b"BUILD_STD" && fields.len() >= 7 {
+            let id = (parse_u32(fields[1].as_slice()) & 0xffff) as u16;
+            let flags = (parse_u32(fields[2].as_slice()) & 0xffff) as u16;
+            let qname = decode_hex(fields[3].as_slice());
+            let qtype = (parse_u32(fields[4].as_slice()) & 0xffff) as u16;
+            let qclass = (parse_u32(fields[5].as_slice()) & 0xffff) as u16;
+            let kind = fields[6].as_slice();
+
+            let is_none = kind == b"NONE";
+            let is_opt = kind == b"OPT";
+            let hdr = wire::Header {
+                id,
+                flags,
+                qdcount: 1,
+                ancount: if is_none || is_opt { 0 } else { 1 },
+                nscount: 0,
+                arcount: if is_opt { 1 } else { 0 },
+            };
+            let mut buf = [0u8; 4096];
+            let mut res: Result<usize, wire::WireError> = wire::encode_header(&hdr, &mut buf);
+            if let Ok(p) = res {
+                res = wire::encode_question(qname.as_slice(), qtype, qclass, &mut buf, p);
+            }
+            if let Ok(p) = res {
+                if kind == b"NONE" {
+                    res = Ok(p);
+                } else if kind == b"A" && fields.len() >= 11 {
+                    let rname = decode_hex(fields[7].as_slice());
+                    let rclass = (parse_u32(fields[8].as_slice()) & 0xffff) as u16;
+                    let ttl = parse_u32(fields[9].as_slice());
+                    let ip_v = decode_hex(fields[10].as_slice());
+                    if ip_v.len() == 4 {
+                        let ip: [u8; 4] = [ip_v[0], ip_v[1], ip_v[2], ip_v[3]];
+                        res = wire::encode_rr_a(rname.as_slice(), rclass, ttl, &ip, &mut buf, p);
+                    } else {
+                        res = Err(wire::WireError::InvalidRdataLength);
+                    }
+                } else if kind == b"AAAA" && fields.len() >= 11 {
+                    let rname = decode_hex(fields[7].as_slice());
+                    let rclass = (parse_u32(fields[8].as_slice()) & 0xffff) as u16;
+                    let ttl = parse_u32(fields[9].as_slice());
+                    let ip_v = decode_hex(fields[10].as_slice());
+                    if ip_v.len() == 16 {
+                        let mut ip = [0u8; 16];
+                        let mut k: usize = 0;
+                        while k < 16 {
+                            ip[k] = ip_v[k];
+                            k += 1;
+                        }
+                        res = wire::encode_rr_aaaa(rname.as_slice(), rclass, ttl, &ip, &mut buf, p);
+                    } else {
+                        res = Err(wire::WireError::InvalidRdataLength);
+                    }
+                } else if (kind == b"CNAME" || kind == b"NS" || kind == b"PTR") && fields.len() >= 11 {
+                    let rname = decode_hex(fields[7].as_slice());
+                    let rclass = (parse_u32(fields[8].as_slice()) & 0xffff) as u16;
+                    let ttl = parse_u32(fields[9].as_slice());
+                    let target = decode_hex(fields[10].as_slice());
+                    let rt = if kind == b"CNAME" {
+                        wire::TYPE_CNAME
+                    } else if kind == b"NS" {
+                        wire::TYPE_NS
+                    } else {
+                        wire::TYPE_PTR
+                    };
+                    res = wire::encode_rr_domain(rname.as_slice(), rt, rclass, ttl, target.as_slice(), &mut buf, p);
+                } else if kind == b"MX" && fields.len() >= 12 {
+                    let rname = decode_hex(fields[7].as_slice());
+                    let rclass = (parse_u32(fields[8].as_slice()) & 0xffff) as u16;
+                    let ttl = parse_u32(fields[9].as_slice());
+                    let pref = (parse_u32(fields[10].as_slice()) & 0xffff) as u16;
+                    let exch = decode_hex(fields[11].as_slice());
+                    res = wire::encode_rr_mx(rname.as_slice(), rclass, ttl, pref, exch.as_slice(), &mut buf, p);
+                } else if kind == b"TXT" && fields.len() >= 11 {
+                    let rname = decode_hex(fields[7].as_slice());
+                    let rclass = (parse_u32(fields[8].as_slice()) & 0xffff) as u16;
+                    let ttl = parse_u32(fields[9].as_slice());
+                    let txt = decode_hex(fields[10].as_slice());
+                    res = wire::encode_rr_txt(rname.as_slice(), rclass, ttl, txt.as_slice(), &mut buf, p);
+                } else if kind == b"SRV" && fields.len() >= 14 {
+                    let rname = decode_hex(fields[7].as_slice());
+                    let rclass = (parse_u32(fields[8].as_slice()) & 0xffff) as u16;
+                    let ttl = parse_u32(fields[9].as_slice());
+                    let prio = (parse_u32(fields[10].as_slice()) & 0xffff) as u16;
+                    let weight = (parse_u32(fields[11].as_slice()) & 0xffff) as u16;
+                    let port = (parse_u32(fields[12].as_slice()) & 0xffff) as u16;
+                    let target = decode_hex(fields[13].as_slice());
+                    res = wire::encode_rr_srv(rname.as_slice(), rclass, ttl, prio, weight, port, target.as_slice(), &mut buf, p);
+                } else if kind == b"SOA" && fields.len() >= 17 {
+                    let rname_owner = decode_hex(fields[7].as_slice());
+                    let rclass = (parse_u32(fields[8].as_slice()) & 0xffff) as u16;
+                    let ttl = parse_u32(fields[9].as_slice());
+                    let mname = decode_hex(fields[10].as_slice());
+                    let rname = decode_hex(fields[11].as_slice());
+                    let serial = parse_u32(fields[12].as_slice());
+                    let refresh = parse_u32(fields[13].as_slice());
+                    let retry = parse_u32(fields[14].as_slice());
+                    let expire = parse_u32(fields[15].as_slice());
+                    let minimum = parse_u32(fields[16].as_slice());
+                    res = wire::encode_rr_soa(
+                        rname_owner.as_slice(), rclass, ttl, mname.as_slice(), rname.as_slice(),
+                        serial, refresh, retry, expire, minimum, &mut buf, p,
+                    );
+                } else if kind == b"OPT" && fields.len() >= 13 {
+                    let udp = (parse_u32(fields[7].as_slice()) & 0xffff) as u16;
+                    let ext_rc = (parse_u32(fields[8].as_slice()) & 0xff) as u8;
+                    let ver = (parse_u32(fields[9].as_slice()) & 0xff) as u8;
+                    let oflags = (parse_u32(fields[10].as_slice()) & 0xffff) as u16;
+                    let ocode = (parse_u32(fields[11].as_slice()) & 0xffff) as u16;
+                    let odata = decode_hex(fields[12].as_slice());
+                    let mut obuf = [0u8; 512];
+                    match wire::encode_opt_option(ocode, odata.as_slice(), &mut obuf, 0) {
+                        Ok(olen) => {
+                            res = wire::encode_rr_opt(udp, ext_rc, ver, oflags, &obuf[0..olen], &mut buf, p);
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                        }
+                    }
+                } else {
+                    res = Err(wire::WireError::InvalidRdataLength);
+                }
+            }
+            match res {
+                Ok(total) => {
+                    let _ = writeln!(stdout, "OK {}", encode_hex(&buf[0..total]));
+                }
+                Err(e) => {
+                    let _ = writeln!(stdout, "ERR {}", wire_err_str(e));
+                }
+            }
+        } else {
+            let _ = writeln!(stdout, "ERR UNKNOWN_CMD");
+        }
+        let _ = stdout.flush();
+    }
+}
