@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "dns_wire",
+    deps = [
+        "@rattle//library/std",
+        "//name:dns_name",
+    ],
+)
+
+rattle_test(
+    name = "dns_wire_test",
+    size = "small",
+    crate = ":dns_wire",
+)

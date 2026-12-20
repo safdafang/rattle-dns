@@ -1,0 +1,101 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dns_wire.crate.given use
+    encode_opt_option-given, encode_record_raw-given, encode_rr_txt-given,
+    parse_opt_record-given, parse_rdata_aaaa-given, parse_rdata_txt-given,
+    validate_packet-given, validate_rdata_txt-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub parse_rdata_aaaa {𝓁} : parse_rdata_aaaa-given {𝓁, _}
+parse_rdata_aaaa = record {
+  copy_aaaa = λ now. (now.i ≤ 16) × (length now.ip ≡ 16);
+  copy_aaaa-measure = λ now. 16 - now.i;
+}
+
+abbrev pub validate_rdata_txt {𝓁} : validate_rdata_txt-given {𝓁, _}
+validate_rdata_txt = record {
+  scan_txt = λ now.
+      (now.args.off ≤ now.cur)
+      × (now.cur ≤ now.rdata_end)
+      × (now.text_len ≤ now.cur - now.args.off)
+      × (now.chunks ≤ now.cur - now.args.off)
+      × (now.args.off < now.cur → 1 ≤ now.chunks);
+  scan_txt-measure = λ now. now.rdata_end - now.cur;
+}
+
+abbrev pub parse_rdata_txt {𝓁} : parse_rdata_txt-given {𝓁, _}
+parse_rdata_txt = record {
+  parse_txt = λ now.
+      (now.args.off ≤ now.cur)
+      × (now.cur ≤ now.rdata_end)
+      × (now.out_pos ≤ now.cur - now.args.off)
+      × (now.out_pos ≤ now.out_cap)
+      × (length now.text_out.old ≡ now.out_cap)
+      × (now.chunks ≤ now.cur - now.args.off)
+      × (now.args.off < now.cur → 1 ≤ now.chunks);
+  parse_txt-measure = λ now. now.rdata_end - now.cur;
+  copy_txt_chunk = λ now.
+      (now.i ≤ now.slen)
+      × (now.cur + now.slen ≤ now.rdata_end)
+      × (now.out_pos + now.slen ≤ now.out_cap)
+      × (length now.text_out.old ≡ now.out_cap);
+  copy_txt_chunk-measure = λ now. now.slen - now.i;
+}
+
+abbrev pub parse_opt_record {𝓁} : parse_opt_record-given {𝓁, _}
+parse_opt_record = record {
+  scan_opts = λ now.
+      (now.args.rr.now.rdata_offset ≤ now.cur)
+      × (now.cur ≤ now.rdata_end)
+      × (now.count ≤ now.cur - now.args.rr.now.rdata_offset);
+  scan_opts-measure = λ now. now.rdata_end - now.cur;
+}
+
+abbrev pub encode_record_raw {𝓁} : encode_record_raw-given {𝓁, _}
+encode_record_raw = record {
+  copy_rdata = λ now.
+      (now.i ≤ now.rdlen)
+      × (now.rdata_off + now.rdlen ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len);
+  copy_rdata-measure = λ now. now.rdlen - now.i;
+}
+
+abbrev pub encode_rr_txt {𝓁} : encode_rr_txt-given {𝓁, _}
+encode_rr_txt = record {
+  write_txt_chunks = λ now.
+      (now.in_pos ≤ now.tlen)
+      × (now.rdata_off ≤ now.out_pos)
+      × (now.out_pos ≤ now.rdata_end)
+      × (length now.dst.old ≡ now.dst_len);
+  write_txt_chunks-measure = λ now. now.tlen - now.in_pos;
+  copy_txt_bytes = λ now.
+      (now.i ≤ now.chunk)
+      × (now.in_pos + now.chunk ≤ now.tlen)
+      × (now.out_pos + now.chunk ≤ now.rdata_end)
+      × (length now.dst.old ≡ now.dst_len);
+  copy_txt_bytes-measure = λ now. now.chunk - now.i;
+}
+
+abbrev pub encode_opt_option {𝓁} : encode_opt_option-given {𝓁, _}
+encode_opt_option = record {
+  copy_opt_data = λ now.
+      (now.i ≤ now.dlen)
+      × (now.args.pos + 4 + now.dlen ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len);
+  copy_opt_data-measure = λ now. now.dlen - now.i;
+}
+
+abbrev pub validate_packet {𝓁} : validate_packet-given {𝓁, _}
+validate_packet = record {
+  scan_qd = λ now. (now.qi ≤ now.qd) × (12 ≤ now.pos) × (now.pos ≤ now.pkt_len);
+  scan_qd-measure = λ now. now.qd - now.qi;
+  scan_an = λ now. (now.ai ≤ now.an) × (now.answers_start ≤ now.pos) × (now.pos ≤ now.pkt_len);
+  scan_an-measure = λ now. now.an - now.ai;
+  scan_ns = λ now. (now.ni ≤ now.ns) × (now.authorities_start ≤ now.pos) × (now.pos ≤ now.pkt_len);
+  scan_ns-measure = λ now. now.ns - now.ni;
+  scan_ar = λ now. (now.ri ≤ now.ar) × (now.additionals_start ≤ now.pos) × (now.pos ≤ now.pkt_len);
+  scan_ar-measure = λ now. now.ar - now.ri;
+}

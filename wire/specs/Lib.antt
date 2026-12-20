@@ -1,0 +1,99 @@
+-- Formal specifications and round-trip theorems for DNS wire-format packets
+-- (RFC 1035, RFC 3596 AAAA, RFC 2782 SRV, RFC 6891 EDNS0).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.dns_name.specs use BytesEqSlice, ValidName
+from native.List use get_or, length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub HEADER_LEN : ℕ
+HEADER_LEN = 12
+
+abbrev pub QUESTION_FIXED_LEN : ℕ
+QUESTION_FIXED_LEN = 4
+
+abbrev pub RR_FIXED_LEN : ℕ
+RR_FIXED_LEN = 10
+
+abbrev pub A_RDATA_LEN : ℕ
+A_RDATA_LEN = 4
+
+abbrev pub AAAA_RDATA_LEN : ℕ
+AAAA_RDATA_LEN = 16
+
+abbrev pub MX_FIXED_LEN : ℕ
+MX_FIXED_LEN = 2
+
+abbrev pub SRV_FIXED_LEN : ℕ
+SRV_FIXED_LEN = 6
+
+abbrev pub SOA_FIXED_LEN : ℕ
+SOA_FIXED_LEN = 20
+
+abbrev pub OPT_OPTION_HEADER_LEN : ℕ
+OPT_OPTION_HEADER_LEN = 4
+
+-- Big-endian 16-bit unsigned integer encoded at `buf[off .. off + 2]`.
+abbrev pub BeU16At : List ℕ → ℕ → ℕ → Type 0
+BeU16At buf off val =
+    (val < 65536)
+    × (off + 2 ≤ length buf)
+    × (get_or buf off 0 ≡ val / 256)
+    × (get_or buf (off + 1) 0 ≡ val % 256)
+
+-- Proof that big-endian u16 encoding and decoding are exact inverses.
+pub be_u16_round_trip : (v : ℕ) → v < 65536 → (v / 256) * 256 + (v % 256) ≡ v
+be_u16_round_trip v hv = omega
+
+-- Exact 12-byte RFC 1035 DNS header wire layout at `buf[off .. off + 12]`.
+abbrev pub HeaderBytesAt : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+HeaderBytesAt buf off id flags qd an ns ar =
+    (off + HEADER_LEN ≤ length buf)
+    × BeU16At buf off id
+    × BeU16At buf (off + 2) flags
+    × BeU16At buf (off + 4) qd
+    × BeU16At buf (off + 6) an
+    × BeU16At buf (off + 8) ns
+    × BeU16At buf (off + 10) ar
+
+-- Exact uncompressed DNS Question section wire layout at `buf[pos .. pos + length name + 4]`.
+abbrev pub IsQuestionAt : List ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+IsQuestionAt buf pos name qtype qclass =
+    (pos + length name + QUESTION_FIXED_LEN ≤ length buf)
+    × ValidName buf pos (length name)
+    × BytesEqSlice name 0 buf pos (length name)
+    × BeU16At buf (pos + length name) qtype
+    × BeU16At buf (pos + length name + 2) qclass
+
+-- Formal RDATA containment predicate: all RDATA bytes lie strictly inside the packet buffer.
+abbrev pub RdataInPacket : List ℕ → ℕ → ℕ → Type 0
+RdataInPacket pkt rdata_off rdlen = rdata_off + rdlen ≤ length pkt
+
+-- Any read at offset `cur` strictly inside `rdata_off .. rdata_off + rdlen` is strictly inside `pkt`.
+pub rdata_read_in_packet : (pkt : List ℕ) (rdata_off rdlen cur : ℕ)
+    → RdataInPacket pkt rdata_off rdlen
+    → rdata_off ≤ cur
+    → cur < rdata_off + rdlen
+    → cur < length pkt
+rdata_read_in_packet pkt rdata_off rdlen cur hbound hge hlt =
+    omega only (hbound, hlt)
+
+-- Formal header round-trip soundness theorem: decoding a 12-byte buffer satisfying `HeaderBytesAt`
+-- yields the exact six 16-bit header fields.
+pub header_round_trip_sound : (buf : List ℕ) (id flags qd an ns ar : ℕ)
+    → HeaderBytesAt buf 0 id flags qd an ns ar
+    → (get_or buf 0 0 * 256 + get_or buf 1 0 ≡ id)
+      × (get_or buf 2 0 * 256 + get_or buf 3 0 ≡ flags)
+      × (get_or buf 4 0 * 256 + get_or buf 5 0 ≡ qd)
+      × (get_or buf 6 0 * 256 + get_or buf 7 0 ≡ an)
+      × (get_or buf 8 0 * 256 + get_or buf 9 0 ≡ ns)
+      × (get_or buf 10 0 * 256 + get_or buf 11 0 ≡ ar)
+header_round_trip_sound buf id flags qd an ns ar h =
+    ( omega only (h.1)
+    , omega only (h.2)
+    , omega only (h.3)
+    , omega only (h.4)
+    , omega only (h.5)
+    , omega only (h.6)
+    )

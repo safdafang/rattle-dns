@@ -1,0 +1,1760 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation DNS wire-format parser, validator, and serializer
+//! (RFC 1035, RFC 3596 AAAA, RFC 2782 SRV, RFC 6891 EDNS0).
+
+ghost { from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌ };
+ghost { from Rattle.dns_name.specs use BytesEqSlice };
+ghost { from native.List use get_or, length };
+ghost { from std.List use List };
+
+use dns_name::{
+    MAX_NAME_LEN, NameError, decode_name, decode_name_in_bounds, encode_wire_name,
+    skip_name, skip_name_in_bounds, validate_uncompressed_name,
+};
+
+pub const HEADER_LEN: usize = 12;
+pub const QUESTION_FIXED_LEN: usize = 4;
+pub const RR_FIXED_LEN: usize = 10;
+
+pub const TYPE_A: u16 = 1;
+pub const TYPE_NS: u16 = 2;
+pub const TYPE_CNAME: u16 = 5;
+pub const TYPE_SOA: u16 = 6;
+pub const TYPE_PTR: u16 = 12;
+pub const TYPE_MX: u16 = 15;
+pub const TYPE_TXT: u16 = 16;
+pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SRV: u16 = 33;
+pub const TYPE_OPT: u16 = 41;
+pub const TYPE_ANY: u16 = 255;
+
+pub const CLASS_IN: u16 = 1;
+pub const CLASS_CS: u16 = 2;
+pub const CLASS_CH: u16 = 3;
+pub const CLASS_HS: u16 = 4;
+pub const CLASS_ANY: u16 = 255;
+
+pub const FLAG_QR: u16 = 0x8000;
+pub const FLAG_AA: u16 = 0x0400;
+pub const FLAG_TC: u16 = 0x0200;
+pub const FLAG_RD: u16 = 0x0100;
+pub const FLAG_RA: u16 = 0x0080;
+pub const FLAG_AD: u16 = 0x0020;
+pub const FLAG_CD: u16 = 0x0010;
+
+pub const RCODE_NOERROR: u8 = 0;
+pub const RCODE_FORMERR: u8 = 1;
+pub const RCODE_SERVFAIL: u8 = 2;
+pub const RCODE_NXDOMAIN: u8 = 3;
+pub const RCODE_NOTIMP: u8 = 4;
+pub const RCODE_REFUSED: u8 = 5;
+
+pub const EDNS_FLAG_DO: u16 = 0x8000;
+
+/// Errors returned by DNS wire-format parsing, validation, and serialization.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum WireError {
+    TruncatedHeader,
+    UnexpectedEof,
+    OutputTooSmall,
+    InvalidLabelType,
+    LabelTooLong,
+    NameTooLong,
+    InvalidPointer,
+    TooManyPointers,
+    EmptyLabel,
+    InvalidName,
+    InvalidRdataLength,
+    InvalidOptName,
+    OptOutsideAdditional,
+    DuplicateOptRecord,
+    InvalidOptOption,
+    InvalidTxtRecord,
+    TrailingData,
+}
+
+#[inline]
+pub fn map_name_error(e: NameError) -> WireError {
+    match e {
+        NameError::UnexpectedEof => WireError::UnexpectedEof,
+        NameError::InvalidLabelType => WireError::InvalidLabelType,
+        NameError::LabelTooLong => WireError::LabelTooLong,
+        NameError::NameTooLong => WireError::NameTooLong,
+        NameError::InvalidPointer => WireError::InvalidPointer,
+        NameError::TooManyPointers => WireError::TooManyPointers,
+        NameError::OutputTooSmall => WireError::OutputTooSmall,
+        NameError::EmptyLabel => WireError::EmptyLabel,
+        NameError::InvalidName => WireError::InvalidName,
+    }
+}
+
+#[inline]
+fn read_u16_be(buf: &[u8], off: usize) -> u16
+    requires { off + 2 ≤ length buf.now }
+    ensures { result ≡ get_or buf.now off 0 * 256 + get_or buf.now (off + 1) 0 }
+{
+    ((buf[off] as u16) * 256) + (buf[off + 1] as u16)
+}
+
+#[inline]
+fn write_u16_be(dst: &mut [u8], off: usize, val: u16)
+    requires { off + 2 ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures written { specs.BeU16At dst.new off val }
+    ensures unchanged_other {
+        (k : ℕ) → ¬ (k ≡ off) → ¬ (k ≡ off + 1) → get_or dst.new k 0 ≡ get_or dst.old k 0
+    }
+{
+    dst[off] = (val / 256) as u8;
+    dst[off + 1] = (val % 256) as u8;
+}
+
+#[inline]
+fn read_u32_be(buf: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length buf.now }
+{
+    ((buf[off] as u32) << 24)
+        | ((buf[off + 1] as u32) << 16)
+        | ((buf[off + 2] as u32) << 8)
+        | (buf[off + 3] as u32)
+}
+
+#[inline]
+fn write_u32_be(dst: &mut [u8], off: usize, val: u32)
+    requires { off + 4 ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+{
+    dst[off] = ((val >> 24) & 0xff) as u8;
+    dst[off + 1] = ((val >> 16) & 0xff) as u8;
+    dst[off + 2] = ((val >> 8) & 0xff) as u8;
+    dst[off + 3] = (val & 0xff) as u8;
+}
+
+/// 12-byte RFC 1035 DNS message header.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Header {
+    pub id: u16,
+    pub flags: u16,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub nscount: u16,
+    pub arcount: u16,
+}
+
+impl Header {
+    pub fn is_response(&self) -> bool {
+        (self.flags & FLAG_QR) != 0
+    }
+
+    pub fn opcode(&self) -> u8 {
+        ((self.flags >> 11) & 0x0f) as u8
+    }
+
+    pub fn aa(&self) -> bool {
+        (self.flags & FLAG_AA) != 0
+    }
+
+    pub fn tc(&self) -> bool {
+        (self.flags & FLAG_TC) != 0
+    }
+
+    pub fn rd(&self) -> bool {
+        (self.flags & FLAG_RD) != 0
+    }
+
+    pub fn ra(&self) -> bool {
+        (self.flags & FLAG_RA) != 0
+    }
+
+    pub fn ad(&self) -> bool {
+        (self.flags & FLAG_AD) != 0
+    }
+
+    pub fn cd(&self) -> bool {
+        (self.flags & FLAG_CD) != 0
+    }
+
+    pub fn rcode(&self) -> u8 {
+        (self.flags & 0x000f) as u8
+    }
+
+    pub fn build_flags(
+        qr: bool,
+        opcode: u8,
+        aa: bool,
+        tc: bool,
+        rd: bool,
+        ra: bool,
+        ad: bool,
+        cd: bool,
+        rcode: u8,
+    ) -> u16 {
+        let mut f: u16 = 0;
+        if qr {
+            f |= FLAG_QR;
+        }
+        f |= ((opcode & 0x0f) as u16) << 11;
+        if aa {
+            f |= FLAG_AA;
+        }
+        if tc {
+            f |= FLAG_TC;
+        }
+        if rd {
+            f |= FLAG_RD;
+        }
+        if ra {
+            f |= FLAG_RA;
+        }
+        if ad {
+            f |= FLAG_AD;
+        }
+        if cd {
+            f |= FLAG_CD;
+        }
+        f |= (rcode & 0x0f) as u16;
+        f
+    }
+}
+
+/// Serializes a 12-byte RFC 1035 DNS header at `dst[0..12]`.
+pub fn encode_header(h: &Header, dst: &mut [u8]) -> Result<usize, WireError>
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures header_bytes {
+        elim result [
+            Ok n ↦ (n ≡ specs.HEADER_LEN)
+                × (specs.HEADER_LEN ≤ length dst.old)
+                × specs.HeaderBytesAt dst.new 0 h.now.id h.now.flags h.now.qdcount h.now.ancount h.now.nscount h.now.arcount
+          | Err _ ↦ length dst.old < specs.HEADER_LEN
+        ]
+    }
+{
+    if dst.len() < HEADER_LEN {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, 0, h.id);
+    write_u16_be(dst, 2, h.flags);
+    write_u16_be(dst, 4, h.qdcount);
+    write_u16_be(dst, 6, h.ancount);
+    write_u16_be(dst, 8, h.nscount);
+    write_u16_be(dst, 10, h.arcount);
+    Ok(HEADER_LEN)
+}
+
+/// Decodes a 12-byte RFC 1035 DNS header from `pkt[0..12]`.
+/// Proved to invert `encode_header` on every possible 12-byte header.
+pub fn decode_header(pkt: &[u8]) -> Result<Header, WireError>
+    ensures truncated {
+        (length pkt.now < specs.HEADER_LEN) → elim result [ Ok _ ↦ ⊥ | Err _ ↦ ⊤ ]
+    }
+    ensures round_trip_header {
+        (id flags qd an ns ar : ℕ)
+            → specs.HeaderBytesAt pkt.now 0 id flags qd an ns ar
+            → elim result [
+                Ok h ↦ (h.id ≡ id)
+                    × (h.flags ≡ flags)
+                    × (h.qdcount ≡ qd)
+                    × (h.ancount ≡ an)
+                    × (h.nscount ≡ ns)
+                    × (h.arcount ≡ ar)
+              | Err _ ↦ ⊥
+            ]
+    }
+{
+    if pkt.len() < HEADER_LEN {
+        return Err(WireError::TruncatedHeader);
+    }
+    let id = read_u16_be(pkt, 0);
+    let flags = read_u16_be(pkt, 2);
+    let qdcount = read_u16_be(pkt, 4);
+    let ancount = read_u16_be(pkt, 6);
+    let nscount = read_u16_be(pkt, 8);
+    let arcount = read_u16_be(pkt, 10);
+    Ok(Header {
+        id,
+        flags,
+        qdcount,
+        ancount,
+        nscount,
+        arcount,
+    })
+}
+
+/// Zero-allocation reference to a parsed DNS Question entry inside a packet buffer.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct QuestionRef {
+    pub name_offset: usize,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub next_pos: usize,
+}
+
+/// Encodes an uncompressed DNS Question (`QNAME || QTYPE || QCLASS`) at `dst[pos..]`.
+pub fn encode_question(
+    name: &[u8],
+    qtype: u16,
+    qclass: u16,
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures encoded_question {
+        elim result [
+            Ok next_pos ↦ (next_pos ≡ pos + length name.now + specs.QUESTION_FIXED_LEN)
+                × (next_pos ≤ length dst.old)
+                × specs.IsQuestionAt dst.new pos name.now qtype qclass
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let after_name = match encode_wire_name(name, dst, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if dst.len() - after_name < QUESTION_FIXED_LEN {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, after_name, qtype);
+    write_u16_be(dst, after_name + 2, qclass);
+    Ok(after_name + QUESTION_FIXED_LEN)
+}
+
+/// Parses a DNS Question starting at `pkt[pos]`, expanding `QNAME` into `name_out`.
+/// Proved to invert `encode_question` on every valid uncompressed Question.
+pub fn parse_question(
+    pkt: &[u8],
+    pos: usize,
+    name_out: &mut [u8],
+) -> Result<(QuestionRef, usize), WireError>
+    ensures out_len { length name_out.new ≡ length name_out.old }
+    ensures bounds {
+        elim result [
+            Ok pair ↦ (pos < pair.0.next_pos)
+                × (pair.0.next_pos ≤ length pkt.now)
+                × (1 ≤ pair.1)
+                × (pair.1 ≤ 255)
+                × (pair.1 ≤ length name_out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures round_trip_question {
+        (name : List ℕ) (qtype qclass : ℕ)
+            → specs.IsQuestionAt pkt.now pos name qtype qclass
+            → (length name ≤ length name_out.old)
+            → elim result [
+                Ok pair ↦ (pair.0.name_offset ≡ pos)
+                    × (pair.0.qtype ≡ qtype)
+                    × (pair.0.qclass ≡ qclass)
+                    × (pair.0.next_pos ≡ pos + length name + specs.QUESTION_FIXED_LEN)
+                    × (pair.1 ≡ length name)
+                    × BytesEqSlice name 0 name_out.new 0 (length name)
+              | Err _ ↦ ⊥
+            ]
+    }
+{
+    let dec = match decode_name(pkt, pos, name_out) {
+        Ok(d) => d,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let after_name = dec.next_pos;
+    if pkt.len() - after_name < QUESTION_FIXED_LEN {
+        return Err(WireError::UnexpectedEof);
+    }
+    let qtype = read_u16_be(pkt, after_name);
+    let qclass = read_u16_be(pkt, after_name + 2);
+    Ok((
+        QuestionRef {
+            name_offset: pos,
+            qtype,
+            qclass,
+            next_pos: after_name + QUESTION_FIXED_LEN,
+        },
+        dec.wire_len,
+    ))
+}
+
+/// Validates and skips a DNS Question at `pkt[pos]` without copying the name.
+pub fn skip_question(pkt: &[u8], pos: usize) -> Result<QuestionRef, WireError>
+    ensures bounds {
+        elim result [
+            Ok q ↦ (pos < q.next_pos) × (q.next_pos ≤ length pkt.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let after_name = match skip_name(pkt, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if pkt.len() - after_name < QUESTION_FIXED_LEN {
+        return Err(WireError::UnexpectedEof);
+    }
+    let qtype = read_u16_be(pkt, after_name);
+    let qclass = read_u16_be(pkt, after_name + 2);
+    Ok(QuestionRef {
+        name_offset: pos,
+        qtype,
+        qclass,
+        next_pos: after_name + QUESTION_FIXED_LEN,
+    })
+}
+
+/// Zero-allocation reference to a parsed DNS Resource Record header and RDATA slice.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct RecordRef {
+    pub name_offset: usize,
+    pub rtype: u16,
+    pub rclass: u16,
+    pub ttl: u32,
+    pub rdata_offset: usize,
+    pub rdlength: u16,
+    pub next_pos: usize,
+}
+
+/// Parses a DNS Resource Record header and proves its RDATA lies strictly within `pkt`.
+pub fn parse_record_header(pkt: &[u8], pos: usize) -> Result<RecordRef, WireError>
+    ensures bounds {
+        elim result [
+            Ok r ↦ (pos < r.next_pos)
+                × (r.name_offset ≡ pos)
+                × (r.rdata_offset + r.rdlength ≡ r.next_pos)
+                × (r.next_pos ≤ length pkt.now)
+                × specs.RdataInPacket pkt.now r.rdata_offset r.rdlength
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let after_name = match skip_name(pkt, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let pkt_len = pkt.len();
+    if pkt_len - after_name < RR_FIXED_LEN {
+        return Err(WireError::UnexpectedEof);
+    }
+    let rtype = read_u16_be(pkt, after_name);
+    let rclass = read_u16_be(pkt, after_name + 2);
+    let ttl = read_u32_be(pkt, after_name + 4);
+    let rdlength = read_u16_be(pkt, after_name + 8);
+    let rdata_offset = after_name + RR_FIXED_LEN;
+    let rdlen_usize = rdlength as usize;
+    if rdlen_usize > pkt_len - rdata_offset {
+        return Err(WireError::UnexpectedEof);
+    }
+    Ok(RecordRef {
+        name_offset: pos,
+        rtype,
+        rclass,
+        ttl,
+        rdata_offset,
+        rdlength,
+        next_pos: rdata_offset + rdlen_usize,
+    })
+}
+
+/// Parses a DNS Resource Record header while also expanding its owner `NAME` into `name_out`.
+pub fn parse_record_with_name(
+    pkt: &[u8],
+    pos: usize,
+    name_out: &mut [u8],
+) -> Result<(RecordRef, usize), WireError>
+    ensures out_len { length name_out.new ≡ length name_out.old }
+    ensures bounds {
+        elim result [
+            Ok pair ↦ (pos < pair.0.next_pos)
+                × (pair.0.name_offset ≡ pos)
+                × (pair.0.rdata_offset + pair.0.rdlength ≡ pair.0.next_pos)
+                × (pair.0.next_pos ≤ length pkt.now)
+                × specs.RdataInPacket pkt.now pair.0.rdata_offset pair.0.rdlength
+                × (1 ≤ pair.1)
+                × (pair.1 ≤ 255)
+                × (pair.1 ≤ length name_out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let dec = match decode_name(pkt, pos, name_out) {
+        Ok(d) => d,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let after_name = dec.next_pos;
+    let pkt_len = pkt.len();
+    if pkt_len - after_name < RR_FIXED_LEN {
+        return Err(WireError::UnexpectedEof);
+    }
+    let rtype = read_u16_be(pkt, after_name);
+    let rclass = read_u16_be(pkt, after_name + 2);
+    let ttl = read_u32_be(pkt, after_name + 4);
+    let rdlength = read_u16_be(pkt, after_name + 8);
+    let rdata_offset = after_name + RR_FIXED_LEN;
+    let rdlen_usize = rdlength as usize;
+    if rdlen_usize > pkt_len - rdata_offset {
+        return Err(WireError::UnexpectedEof);
+    }
+    Ok((
+        RecordRef {
+            name_offset: pos,
+            rtype,
+            rclass,
+            ttl,
+            rdata_offset,
+            rdlength,
+            next_pos: rdata_offset + rdlen_usize,
+        },
+        dec.wire_len,
+    ))
+}
+
+/// Parses an `A` record RDATA (RFC 1035 §3.4.1): exactly 4 IPv4 octets.
+pub fn parse_rdata_a(pkt: &[u8], off: usize, rdlen: usize) -> Result<[u8; 4], WireError>
+    requires { off + rdlen ≤ length pkt.now }
+{
+    if rdlen != 4 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    Ok([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]])
+}
+
+/// Parses an `AAAA` record RDATA (RFC 3596 §2.2): exactly 16 IPv6 octets.
+pub fn parse_rdata_aaaa(pkt: &[u8], off: usize, rdlen: usize) -> Result<[u8; 16], WireError>
+    requires { off + rdlen ≤ length pkt.now }
+{
+    if rdlen != 16 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    let mut ip = [0u8; 16];
+    let mut i: usize = 0;
+    'copy_aaaa: while i < 16 {
+        ip[i] = pkt[off + i];
+        i += 1;
+    }
+    Ok(ip)
+}
+
+/// Parses a single domain-name RDATA (`CNAME`, `NS`, `PTR`) bounded strictly by `off..off+rdlen`.
+pub fn parse_rdata_domain(
+    pkt: &[u8],
+    off: usize,
+    rdlen: usize,
+    out: &mut [u8],
+) -> Result<usize, WireError>
+    requires { off + rdlen ≤ length pkt.now }
+    ensures out_len { length out.new ≡ length out.old }
+    ensures bounds {
+        elim result [
+            Ok n ↦ (1 ≤ n) × (n ≤ 255) × (n ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let rdata_end = off + rdlen;
+    let dec = match decode_name_in_bounds(pkt, off, rdata_end, out) {
+        Ok(d) => d,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if dec.next_pos != rdata_end {
+        return Err(WireError::InvalidRdataLength);
+    }
+    Ok(dec.wire_len)
+}
+
+/// Parsed `MX` record RDATA (RFC 1035 §3.3.9).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct MxRecord {
+    pub preference: u16,
+    pub exchange_len: usize,
+}
+
+/// Parses an `MX` record RDATA (`PREFERENCE: u16 || EXCHANGE: domain-name`) within `off..off+rdlen`.
+pub fn parse_rdata_mx(
+    pkt: &[u8],
+    off: usize,
+    rdlen: usize,
+    exchange_out: &mut [u8],
+) -> Result<MxRecord, WireError>
+    requires { off + rdlen ≤ length pkt.now }
+    ensures out_len { length exchange_out.new ≡ length exchange_out.old }
+    ensures bounds {
+        elim result [
+            Ok mx ↦ (1 ≤ mx.exchange_len)
+                × (mx.exchange_len ≤ 255)
+                × (mx.exchange_len ≤ length exchange_out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if rdlen < 3 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    let preference = read_u16_be(pkt, off);
+    let rdata_end = off + rdlen;
+    let dec = match decode_name_in_bounds(pkt, off + 2, rdata_end, exchange_out) {
+        Ok(d) => d,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if dec.next_pos != rdata_end {
+        return Err(WireError::InvalidRdataLength);
+    }
+    Ok(MxRecord {
+        preference,
+        exchange_len: dec.wire_len,
+    })
+}
+
+/// Summary of validated `TXT` character-strings (RFC 1035 §3.3.14).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct TxtSummary {
+    pub chunk_count: usize,
+    pub total_text_len: usize,
+}
+
+/// Validates a `TXT` record RDATA (one or more length-prefixed character-strings filling `rdlen`).
+pub fn validate_rdata_txt(pkt: &[u8], off: usize, rdlen: usize) -> Result<TxtSummary, WireError>
+    requires { off + rdlen ≤ length pkt.now }
+    ensures bounds {
+        elim result [
+            Ok s ↦ (1 ≤ s.chunk_count) × (s.total_text_len ≤ rdlen)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if rdlen == 0 {
+        return Err(WireError::InvalidTxtRecord);
+    }
+    let rdata_end = off + rdlen;
+    let mut cur = off;
+    let mut chunks: usize = 0;
+    let mut text_len: usize = 0;
+
+    'scan_txt: while cur < rdata_end {
+        let slen = pkt[cur] as usize;
+        cur += 1;
+        if slen > rdata_end - cur {
+            return Err(WireError::InvalidTxtRecord);
+        }
+        cur += slen;
+        text_len += slen;
+        chunks += 1;
+    }
+    Ok(TxtSummary {
+        chunk_count: chunks,
+        total_text_len: text_len,
+    })
+}
+
+/// Parses a `TXT` record RDATA, concatenating all character-strings into `text_out`.
+pub fn parse_rdata_txt(
+    pkt: &[u8],
+    off: usize,
+    rdlen: usize,
+    text_out: &mut [u8],
+) -> Result<TxtSummary, WireError>
+    requires { off + rdlen ≤ length pkt.now }
+    ensures out_len { length text_out.new ≡ length text_out.old }
+    ensures bounds {
+        elim result [
+            Ok s ↦ (1 ≤ s.chunk_count)
+                × (s.total_text_len ≤ rdlen)
+                × (s.total_text_len ≤ length text_out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if rdlen == 0 {
+        return Err(WireError::InvalidTxtRecord);
+    }
+    let rdata_end = off + rdlen;
+    let out_cap = text_out.len();
+    let mut cur = off;
+    let mut out_pos: usize = 0;
+    let mut chunks: usize = 0;
+
+    'parse_txt: while cur < rdata_end {
+        let slen = pkt[cur] as usize;
+        cur += 1;
+        if slen > rdata_end - cur {
+            return Err(WireError::InvalidTxtRecord);
+        }
+        if slen > out_cap - out_pos {
+            return Err(WireError::OutputTooSmall);
+        }
+        let mut i: usize = 0;
+        'copy_txt_chunk: while i < slen {
+            text_out[out_pos + i] = pkt[cur + i];
+            i += 1;
+        }
+        cur += slen;
+        out_pos += slen;
+        chunks += 1;
+    }
+    Ok(TxtSummary {
+        chunk_count: chunks,
+        total_text_len: out_pos,
+    })
+}
+
+/// Parsed `SRV` record RDATA (RFC 2782).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SrvRecord {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    pub target_len: usize,
+}
+
+/// Parses an `SRV` record RDATA (`PRIORITY || WEIGHT || PORT || TARGET`) within `off..off+rdlen`.
+pub fn parse_rdata_srv(
+    pkt: &[u8],
+    off: usize,
+    rdlen: usize,
+    target_out: &mut [u8],
+) -> Result<SrvRecord, WireError>
+    requires { off + rdlen ≤ length pkt.now }
+    ensures out_len { length target_out.new ≡ length target_out.old }
+    ensures bounds {
+        elim result [
+            Ok srv ↦ (1 ≤ srv.target_len)
+                × (srv.target_len ≤ 255)
+                × (srv.target_len ≤ length target_out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if rdlen < 7 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    let priority = read_u16_be(pkt, off);
+    let weight = read_u16_be(pkt, off + 2);
+    let port = read_u16_be(pkt, off + 4);
+    let rdata_end = off + rdlen;
+    let dec = match decode_name_in_bounds(pkt, off + 6, rdata_end, target_out) {
+        Ok(d) => d,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if dec.next_pos != rdata_end {
+        return Err(WireError::InvalidRdataLength);
+    }
+    Ok(SrvRecord {
+        priority,
+        weight,
+        port,
+        target_len: dec.wire_len,
+    })
+}
+
+/// Parsed `SOA` record RDATA (RFC 1035 §3.3.13).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SoaRecord {
+    pub mname_len: usize,
+    pub rname_len: usize,
+    pub serial: u32,
+    pub refresh: u32,
+    pub retry: u32,
+    pub expire: u32,
+    pub minimum: u32,
+}
+
+/// Parses an `SOA` record RDATA (`MNAME || RNAME || 5 * u32`) strictly within `off..off+rdlen`.
+pub fn parse_rdata_soa(
+    pkt: &[u8],
+    off: usize,
+    rdlen: usize,
+    mname_out: &mut [u8],
+    rname_out: &mut [u8],
+) -> Result<SoaRecord, WireError>
+    requires { off + rdlen ≤ length pkt.now }
+    ensures m_len { length mname_out.new ≡ length mname_out.old }
+    ensures r_len { length rname_out.new ≡ length rname_out.old }
+    ensures bounds {
+        elim result [
+            Ok soa ↦ (1 ≤ soa.mname_len)
+                × (soa.mname_len ≤ 255)
+                × (soa.mname_len ≤ length mname_out.old)
+                × (1 ≤ soa.rname_len)
+                × (soa.rname_len ≤ 255)
+                × (soa.rname_len ≤ length rname_out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if rdlen < 22 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    let rdata_end = off + rdlen;
+    let d1 = match decode_name_in_bounds(pkt, off, rdata_end, mname_out) {
+        Ok(d) => d,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let d2 = match decode_name_in_bounds(pkt, d1.next_pos, rdata_end, rname_out) {
+        Ok(d) => d,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let fixed_off = d2.next_pos;
+    if rdata_end - fixed_off != 20 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    let serial = read_u32_be(pkt, fixed_off);
+    let refresh = read_u32_be(pkt, fixed_off + 4);
+    let retry = read_u32_be(pkt, fixed_off + 8);
+    let expire = read_u32_be(pkt, fixed_off + 12);
+    let minimum = read_u32_be(pkt, fixed_off + 16);
+    Ok(SoaRecord {
+        mname_len: d1.wire_len,
+        rname_len: d2.wire_len,
+        serial,
+        refresh,
+        retry,
+        expire,
+        minimum,
+    })
+}
+
+/// Zero-allocation reference to a single EDNS0 OPT option (RFC 6891 §6.1.2).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct OptOptionRef {
+    pub code: u16,
+    pub data_offset: usize,
+    pub data_len: u16,
+    pub next_pos: usize,
+}
+
+/// Parses a single EDNS0 OPT option (`CODE: u16 || LEN: u16 || DATA`) inside `pos..rdata_end`.
+pub fn parse_opt_option(
+    pkt: &[u8],
+    pos: usize,
+    rdata_end: usize,
+) -> Result<OptOptionRef, WireError>
+    requires { (pos ≤ rdata_end) × (rdata_end ≤ length pkt.now) }
+    ensures bounds {
+        elim result [
+            Ok opt ↦ (pos < opt.next_pos)
+                × (opt.data_offset + opt.data_len ≡ opt.next_pos)
+                × (opt.next_pos ≤ rdata_end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if rdata_end - pos < 4 {
+        return Err(WireError::InvalidOptOption);
+    }
+    let code = read_u16_be(pkt, pos);
+    let data_len = read_u16_be(pkt, pos + 2);
+    let data_offset = pos + 4;
+    let dlen = data_len as usize;
+    if dlen > rdata_end - data_offset {
+        return Err(WireError::InvalidOptOption);
+    }
+    Ok(OptOptionRef {
+        code,
+        data_offset,
+        data_len,
+        next_pos: data_offset + dlen,
+    })
+}
+
+/// Parsed EDNS0 `OPT` pseudo-record (RFC 6891).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct OptRecord {
+    pub udp_payload_size: u16,
+    pub ext_rcode: u8,
+    pub version: u8,
+    pub flags: u16,
+    pub option_count: usize,
+}
+
+impl OptRecord {
+    pub fn dnssec_ok(&self) -> bool {
+        (self.flags & EDNS_FLAG_DO) != 0
+    }
+}
+
+/// Validates and parses an EDNS0 `OPT` pseudo-RR (RFC 6891):
+/// checks root owner name (`0x00`), extracts UDP payload size / extended RCODE / version / DO flags,
+/// and validates every OPT option strictly within `rr.rdata_offset .. rr.rdata_offset + rr.rdlength`.
+pub fn parse_opt_record(pkt: &[u8], rr: &RecordRef) -> Result<OptRecord, WireError>
+    requires {
+        (rr.now.name_offset < length pkt.now)
+            × (rr.now.rdata_offset + rr.now.rdlength ≤ length pkt.now)
+    }
+{
+    if rr.rtype != TYPE_OPT {
+        return Err(WireError::InvalidRdataLength);
+    }
+    // RFC 6891 §6.1.2: NAME MUST be 0 (root domain)
+    if pkt[rr.name_offset] != 0 {
+        return Err(WireError::InvalidOptName);
+    }
+    let rdata_end = rr.rdata_offset + (rr.rdlength as usize);
+    let mut cur = rr.rdata_offset;
+    let mut count: usize = 0;
+
+    'scan_opts: while cur < rdata_end {
+        match parse_opt_option(pkt, cur, rdata_end) {
+            Ok(opt) => {
+                cur = opt.next_pos;
+                count += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let ext_rcode = ((rr.ttl >> 24) & 0xff) as u8;
+    let version = ((rr.ttl >> 16) & 0xff) as u8;
+    let flags = (rr.ttl & 0xffff) as u16;
+    Ok(OptRecord {
+        udp_payload_size: rr.rclass,
+        ext_rcode,
+        version,
+        flags,
+        option_count: count,
+    })
+}
+
+/// Writes an RR header and raw RDATA bytes at `dst[pos..]`.
+pub fn encode_record_raw(
+    name: &[u8],
+    rtype: u16,
+    rclass: u16,
+    ttl: u32,
+    rdata: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let rdlen = rdata.len();
+    if rdlen > 65535 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    let after_name = match encode_wire_name(name, dst, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let dst_len = dst.len();
+    if dst_len - after_name < RR_FIXED_LEN {
+        return Err(WireError::OutputTooSmall);
+    }
+    let rdata_off = after_name + RR_FIXED_LEN;
+    if rdlen > dst_len - rdata_off {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, after_name, rtype);
+    write_u16_be(dst, after_name + 2, rclass);
+    write_u32_be(dst, after_name + 4, ttl);
+    write_u16_be(dst, after_name + 8, rdlen as u16);
+
+    let mut i: usize = 0;
+    'copy_rdata: while i < rdlen {
+        dst[rdata_off + i] = rdata[i];
+        i += 1;
+    }
+    Ok(rdata_off + rdlen)
+}
+
+/// Serializes an `A` Resource Record into `dst[pos..]`.
+pub fn encode_rr_a(
+    name: &[u8],
+    rclass: u16,
+    ttl: u32,
+    ip: &[u8; 4],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    encode_record_raw(name, TYPE_A, rclass, ttl, ip, dst, pos)
+}
+
+/// Serializes an `AAAA` Resource Record (RFC 3596) into `dst[pos..]`.
+pub fn encode_rr_aaaa(
+    name: &[u8],
+    rclass: u16,
+    ttl: u32,
+    ip: &[u8; 16],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    encode_record_raw(name, TYPE_AAAA, rclass, ttl, ip, dst, pos)
+}
+
+/// Serializes a single-domain-name Resource Record (`CNAME`, `NS`, `PTR`) into `dst[pos..]`.
+pub fn encode_rr_domain(
+    name: &[u8],
+    rtype: u16,
+    rclass: u16,
+    ttl: u32,
+    target: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlen = match validate_uncompressed_name(target) {
+        Ok(l) => l,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if tlen != target.len() {
+        return Err(WireError::InvalidName);
+    }
+    encode_record_raw(name, rtype, rclass, ttl, target, dst, pos)
+}
+
+/// Serializes an `MX` Resource Record into `dst[pos..]`.
+pub fn encode_rr_mx(
+    name: &[u8],
+    rclass: u16,
+    ttl: u32,
+    preference: u16,
+    exchange: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let ex_len = match validate_uncompressed_name(exchange) {
+        Ok(l) => l,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if ex_len != exchange.len() {
+        return Err(WireError::InvalidName);
+    }
+    let after_name = match encode_wire_name(name, dst, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let rdlen = 2 + ex_len;
+    let dst_len = dst.len();
+    if dst_len - after_name < RR_FIXED_LEN + rdlen {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, after_name, TYPE_MX);
+    write_u16_be(dst, after_name + 2, rclass);
+    write_u32_be(dst, after_name + 4, ttl);
+    write_u16_be(dst, after_name + 8, rdlen as u16);
+    write_u16_be(dst, after_name + 10, preference);
+    match encode_wire_name(exchange, dst, after_name + 12) {
+        Ok(p) => Ok(p),
+        Err(e) => Err(map_name_error(e)),
+    }
+}
+
+/// Serializes a `TXT` Resource Record into `dst[pos..]`, automatically chunking into
+/// <= 255-byte RFC 1035 character-strings.
+pub fn encode_rr_txt(
+    name: &[u8],
+    rclass: u16,
+    ttl: u32,
+    text: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlen = text.len();
+    if tlen > 65279 {
+        return Err(WireError::InvalidRdataLength);
+    }
+    let rdlen: usize = if tlen == 0 {
+        1
+    } else {
+        tlen + ((tlen + 254) / 255)
+    };
+    let after_name = match encode_wire_name(name, dst, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let dst_len = dst.len();
+    if dst_len - after_name < RR_FIXED_LEN {
+        return Err(WireError::OutputTooSmall);
+    }
+    let rdata_off = after_name + RR_FIXED_LEN;
+    if rdlen > dst_len - rdata_off {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, after_name, TYPE_TXT);
+    write_u16_be(dst, after_name + 2, rclass);
+    write_u32_be(dst, after_name + 4, ttl);
+    write_u16_be(dst, after_name + 8, rdlen as u16);
+
+    if tlen == 0 {
+        dst[rdata_off] = 0u8;
+        return Ok(rdata_off + 1);
+    }
+
+    let mut in_pos: usize = 0;
+    let mut out_pos: usize = rdata_off;
+    let rdata_end = rdata_off + rdlen;
+    'write_txt_chunks: while in_pos < tlen {
+        let rem = tlen - in_pos;
+        let chunk = if rem > 255 { 255 } else { rem };
+        if 1 + chunk > rdata_end - out_pos {
+            return Err(WireError::OutputTooSmall);
+        }
+        dst[out_pos] = chunk as u8;
+        out_pos += 1;
+        let mut i: usize = 0;
+        'copy_txt_bytes: while i < chunk {
+            dst[out_pos + i] = text[in_pos + i];
+            i += 1;
+        }
+        in_pos += chunk;
+        out_pos += chunk;
+    }
+    Ok(out_pos)
+}
+
+/// Serializes an `SRV` Resource Record (RFC 2782) into `dst[pos..]`.
+pub fn encode_rr_srv(
+    name: &[u8],
+    rclass: u16,
+    ttl: u32,
+    priority: u16,
+    weight: u16,
+    port: u16,
+    target: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlen = match validate_uncompressed_name(target) {
+        Ok(l) => l,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if tlen != target.len() {
+        return Err(WireError::InvalidName);
+    }
+    let after_name = match encode_wire_name(name, dst, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let rdlen = 6 + tlen;
+    let dst_len = dst.len();
+    if dst_len - after_name < RR_FIXED_LEN + rdlen {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, after_name, TYPE_SRV);
+    write_u16_be(dst, after_name + 2, rclass);
+    write_u32_be(dst, after_name + 4, ttl);
+    write_u16_be(dst, after_name + 8, rdlen as u16);
+    write_u16_be(dst, after_name + 10, priority);
+    write_u16_be(dst, after_name + 12, weight);
+    write_u16_be(dst, after_name + 14, port);
+    match encode_wire_name(target, dst, after_name + 16) {
+        Ok(p) => Ok(p),
+        Err(e) => Err(map_name_error(e)),
+    }
+}
+
+/// Serializes an `SOA` Resource Record (RFC 1035 §3.3.13) into `dst[pos..]`.
+pub fn encode_rr_soa(
+    name: &[u8],
+    rclass: u16,
+    ttl: u32,
+    mname: &[u8],
+    rname: &[u8],
+    serial: u32,
+    refresh: u32,
+    retry: u32,
+    expire: u32,
+    minimum: u32,
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mlen = match validate_uncompressed_name(mname) {
+        Ok(l) => l,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if mlen != mname.len() {
+        return Err(WireError::InvalidName);
+    }
+    let rlen = match validate_uncompressed_name(rname) {
+        Ok(l) => l,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if rlen != rname.len() {
+        return Err(WireError::InvalidName);
+    }
+    let after_name = match encode_wire_name(name, dst, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let rdlen = mlen + rlen + 20;
+    let dst_len = dst.len();
+    if dst_len - after_name < RR_FIXED_LEN + rdlen {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, after_name, TYPE_SOA);
+    write_u16_be(dst, after_name + 2, rclass);
+    write_u32_be(dst, after_name + 4, ttl);
+    write_u16_be(dst, after_name + 8, rdlen as u16);
+
+    let after_mname = match encode_wire_name(mname, dst, after_name + 10) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    let after_rname = match encode_wire_name(rname, dst, after_mname) {
+        Ok(p) => p,
+        Err(e) => return Err(map_name_error(e)),
+    };
+    if dst.len() - after_rname < 20 {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u32_be(dst, after_rname, serial);
+    write_u32_be(dst, after_rname + 4, refresh);
+    write_u32_be(dst, after_rname + 8, retry);
+    write_u32_be(dst, after_rname + 12, expire);
+    write_u32_be(dst, after_rname + 16, minimum);
+    Ok(after_rname + 20)
+}
+
+/// Serializes a single EDNS0 OPT option (`CODE || LEN || DATA`) into `dst[pos..]`.
+pub fn encode_opt_option(
+    code: u16,
+    data: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos + 4 ≤ next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let dlen = data.len();
+    if dlen > 65535 {
+        return Err(WireError::InvalidOptOption);
+    }
+    let dst_len = dst.len();
+    if dst_len - pos < 4 || dlen > dst_len - (pos + 4) {
+        return Err(WireError::OutputTooSmall);
+    }
+    write_u16_be(dst, pos, code);
+    write_u16_be(dst, pos + 2, dlen as u16);
+    let mut i: usize = 0;
+    'copy_opt_data: while i < dlen {
+        dst[pos + 4 + i] = data[i];
+        i += 1;
+    }
+    Ok(pos + 4 + dlen)
+}
+
+/// Serializes an EDNS0 `OPT` pseudo-RR (RFC 6891) into `dst[pos..]`.
+pub fn encode_rr_opt(
+    udp_payload_size: u16,
+    ext_rcode: u8,
+    version: u8,
+    flags: u16,
+    options_wire: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, WireError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let root_name: [u8; 1] = [0u8];
+    let ttl: u32 = ((ext_rcode as u32) << 24) | ((version as u32) << 16) | (flags as u32);
+    encode_record_raw(&root_name, TYPE_OPT, udp_payload_size, ttl, options_wire, dst, pos)
+}
+
+/// Validates a single RR's RDATA strictly within `rr.rdata_offset .. rr.rdata_offset + rr.rdlength`.
+pub fn validate_rdata_by_type(
+    pkt: &[u8],
+    rr: &RecordRef,
+    is_additional: bool,
+) -> Result<(), WireError>
+    requires {
+        (rr.now.name_offset < length pkt.now)
+            × (rr.now.rdata_offset + rr.now.rdlength ≤ length pkt.now)
+    }
+{
+    let off = rr.rdata_offset;
+    let rdlen = rr.rdlength as usize;
+    let rdata_end = off + rdlen;
+
+    if rr.rtype == TYPE_A {
+        if rdlen != 4 {
+            return Err(WireError::InvalidRdataLength);
+        }
+        Ok(())
+    } else if rr.rtype == TYPE_AAAA {
+        if rdlen != 16 {
+            return Err(WireError::InvalidRdataLength);
+        }
+        Ok(())
+    } else if rr.rtype == TYPE_CNAME || rr.rtype == TYPE_NS || rr.rtype == TYPE_PTR {
+        let next = match skip_name_in_bounds(pkt, off, rdata_end) {
+            Ok(p) => p,
+            Err(e) => return Err(map_name_error(e)),
+        };
+        if next != rdata_end {
+            return Err(WireError::InvalidRdataLength);
+        }
+        Ok(())
+    } else if rr.rtype == TYPE_MX {
+        if rdlen < 3 {
+            return Err(WireError::InvalidRdataLength);
+        }
+        let next = match skip_name_in_bounds(pkt, off + 2, rdata_end) {
+            Ok(p) => p,
+            Err(e) => return Err(map_name_error(e)),
+        };
+        if next != rdata_end {
+            return Err(WireError::InvalidRdataLength);
+        }
+        Ok(())
+    } else if rr.rtype == TYPE_TXT {
+        match validate_rdata_txt(pkt, off, rdlen) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else if rr.rtype == TYPE_SRV {
+        if rdlen < 7 {
+            return Err(WireError::InvalidRdataLength);
+        }
+        let next = match skip_name_in_bounds(pkt, off + 6, rdata_end) {
+            Ok(p) => p,
+            Err(e) => return Err(map_name_error(e)),
+        };
+        if next != rdata_end {
+            return Err(WireError::InvalidRdataLength);
+        }
+        Ok(())
+    } else if rr.rtype == TYPE_SOA {
+        if rdlen < 22 {
+            return Err(WireError::InvalidRdataLength);
+        }
+        let after_mname = match skip_name_in_bounds(pkt, off, rdata_end) {
+            Ok(p) => p,
+            Err(e) => return Err(map_name_error(e)),
+        };
+        let after_rname = match skip_name_in_bounds(pkt, after_mname, rdata_end) {
+            Ok(p) => p,
+            Err(e) => return Err(map_name_error(e)),
+        };
+        if rdata_end - after_rname != 20 {
+            return Err(WireError::InvalidRdataLength);
+        }
+        Ok(())
+    } else if rr.rtype == TYPE_OPT {
+        if !is_additional {
+            return Err(WireError::OptOutsideAdditional);
+        }
+        match parse_opt_record(pkt, rr) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        // Unknown RR types are opaque bytes already proved in-bounds by parse_record_header.
+        Ok(())
+    }
+}
+
+/// Summary offsets of a fully validated DNS message across all four sections.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct PacketSummary {
+    pub header: Header,
+    pub questions_start: usize,
+    pub answers_start: usize,
+    pub authorities_start: usize,
+    pub additionals_start: usize,
+    pub packet_end: usize,
+    pub has_edns0: bool,
+    pub edns_udp_size: u16,
+}
+
+/// Validates an entire DNS wire-format message (Header, Question, Answer, Authority, Additional),
+/// rejecting pointer loops, invalid label types, RFC 1035 length violations, malformed RDATA,
+/// misplaced or duplicate OPT records, truncated packets, and trailing garbage.
+pub fn validate_packet(pkt: &[u8]) -> Result<PacketSummary, WireError>
+    ensures bounds {
+        elim result [
+            Ok s ↦ (s.questions_start ≡ specs.HEADER_LEN)
+                × (s.questions_start ≤ s.answers_start)
+                × (s.answers_start ≤ s.authorities_start)
+                × (s.authorities_start ≤ s.additionals_start)
+                × (s.additionals_start ≤ s.packet_end)
+                × (s.packet_end ≡ length pkt.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let header = match decode_header(pkt) {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+    let pkt_len = pkt.len();
+    let mut pos: usize = HEADER_LEN;
+
+    // 1. Question section
+    let qd = header.qdcount as usize;
+    let mut qi: usize = 0;
+    'scan_qd: while qi < qd {
+        match skip_question(pkt, pos) {
+            Ok(q) => pos = q.next_pos,
+            Err(e) => return Err(e),
+        }
+        qi += 1;
+    }
+    let answers_start = pos;
+
+    // 2. Answer section
+    let an = header.ancount as usize;
+    let mut ai: usize = 0;
+    'scan_an: while ai < an {
+        let rr = match parse_record_header(pkt, pos) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        match validate_rdata_by_type(pkt, &rr, false) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        pos = rr.next_pos;
+        ai += 1;
+    }
+    let authorities_start = pos;
+
+    // 3. Authority section
+    let ns = header.nscount as usize;
+    let mut ni: usize = 0;
+    'scan_ns: while ni < ns {
+        let rr = match parse_record_header(pkt, pos) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        match validate_rdata_by_type(pkt, &rr, false) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        pos = rr.next_pos;
+        ni += 1;
+    }
+    let additionals_start = pos;
+
+    // 4. Additional section
+    let ar = header.arcount as usize;
+    let mut ri: usize = 0;
+    let mut has_edns0 = false;
+    let mut edns_udp_size: u16 = 0;
+    'scan_ar: while ri < ar {
+        let rr = match parse_record_header(pkt, pos) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        if rr.rtype == TYPE_OPT {
+            if has_edns0 {
+                return Err(WireError::DuplicateOptRecord);
+            }
+            match parse_opt_record(pkt, &rr) {
+                Ok(opt) => {
+                    has_edns0 = true;
+                    edns_udp_size = opt.udp_payload_size;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            match validate_rdata_by_type(pkt, &rr, true) {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        pos = rr.next_pos;
+        ri += 1;
+    }
+
+    if pos != pkt_len {
+        return Err(WireError::TrailingData);
+    }
+
+    Ok(PacketSummary {
+        header,
+        questions_start: HEADER_LEN,
+        answers_start,
+        authorities_start,
+        additionals_start,
+        packet_end: pos,
+        has_edns0,
+        edns_udp_size,
+    })
+}
+
+#[test]
+#[partial]
+fn test_wire_header_question_and_all_rr_types() {
+    let mut buf = [0u8; 512];
+    let flags = Header::build_flags(true, 0, true, false, true, true, false, false, RCODE_NOERROR);
+    let hdr = Header {
+        id: 0x1A2B,
+        flags,
+        qdcount: 1,
+        ancount: 7,
+        nscount: 1,
+        arcount: 2,
+    };
+    let mut pos = match encode_header(&hdr, &mut buf) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(pos == 12);
+    let dec_hdr = decode_header(&buf[0..12]);
+    assert!(dec_hdr == Ok(hdr));
+    assert!(hdr.is_response());
+    assert!(hdr.aa());
+    assert!(hdr.rd());
+    assert!(hdr.ra());
+    assert!(hdr.rcode() == RCODE_NOERROR);
+
+    let qname = b"\x03www\x07example\x03com\x00";
+    let ns1 = b"\x03ns1\x07example\x03com\x00";
+    let hostmaster = b"\x0aadmin-team\x07example\x03com\x00";
+    let mail = b"\x04mail\x07example\x03com\x00";
+    let target = b"\x03app\x07example\x03com\x00";
+
+    // Question
+    pos = match encode_question(qname, TYPE_A, CLASS_IN, &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Answer 1: A
+    pos = match encode_rr_a(qname, CLASS_IN, 300, &[93, 184, 216, 34], &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Answer 2: AAAA
+    let ipv6: [u8; 16] = [
+        0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01,
+        0x02, 0x48, 0x18, 0x93, 0x25, 0xc8, 0x19, 0x46,
+    ];
+    pos = match encode_rr_aaaa(qname, CLASS_IN, 300, &ipv6, &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Answer 3: CNAME
+    pos = match encode_rr_domain(qname, TYPE_CNAME, CLASS_IN, 600, target, &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Answer 4: PTR
+    pos = match encode_rr_domain(qname, TYPE_PTR, CLASS_IN, 600, target, &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Answer 5: MX
+    pos = match encode_rr_mx(qname, CLASS_IN, 3600, 10, mail, &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Answer 6: TXT
+    pos = match encode_rr_txt(qname, CLASS_IN, 120, b"v=spf1 -all", &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Answer 7: SRV
+    pos = match encode_rr_srv(qname, CLASS_IN, 60, 10, 20, 443, target, &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Authority 1: SOA
+    pos = match encode_rr_soa(
+        qname, CLASS_IN, 3600, ns1, hostmaster, 2026122001, 7200, 900, 1209600, 300, &mut buf, pos,
+    ) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Additional 1: NS
+    pos = match encode_rr_domain(qname, TYPE_NS, CLASS_IN, 86400, ns1, &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    // Additional 2: EDNS0 OPT with one cookie option (code 10, 8 bytes)
+    let mut opt_buf = [0u8; 32];
+    let opt_len = match encode_opt_option(10, &[1, 2, 3, 4, 5, 6, 7, 8], &mut opt_buf, 0) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    pos = match encode_rr_opt(1232, 0, 0, EDNS_FLAG_DO, &opt_buf[0..opt_len], &mut buf, pos) {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+
+    let pkt = &buf[0..pos];
+    let summary = match validate_packet(pkt) {
+        Ok(s) => s,
+        Err(_) => {
+            assert!(false);
+            PacketSummary {
+                header: hdr,
+                questions_start: 0,
+                answers_start: 0,
+                authorities_start: 0,
+                additionals_start: 0,
+                packet_end: 0,
+                has_edns0: false,
+                edns_udp_size: 0,
+            }
+        }
+    };
+    assert!(summary.header == hdr);
+    assert!(summary.packet_end == pos);
+    assert!(summary.has_edns0);
+    assert!(summary.edns_udp_size == 1232);
+
+    // Parse Question back and check round-trip
+    let mut name_buf = [0u8; 255];
+    let (qref, qlen) = match parse_question(pkt, summary.questions_start, &mut name_buf) {
+        Ok(v) => v,
+        Err(_) => {
+            assert!(false);
+            (QuestionRef { name_offset: 0, qtype: 0, qclass: 0, next_pos: 0 }, 0)
+        }
+    };
+    assert!(qref.qtype == TYPE_A);
+    assert!(qref.qclass == CLASS_IN);
+    assert!(qlen == qname.len());
+    assert!(&name_buf[0..qlen] == qname);
+}
+
+#[test]
+#[partial]
+fn test_wire_malformed_packets_rejected() {
+    // Truncated header
+    assert!(decode_header(&[0u8; 11]) == Err(WireError::TruncatedHeader));
+    assert!(validate_packet(&[0u8; 11]) == Err(WireError::TruncatedHeader));
+
+    // Self-pointer in Question section (0xC0 0x0C at offset 12)
+    let self_ptr_pkt: [u8; 18] = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
+    ];
+    assert!(validate_packet(&self_ptr_pkt) == Err(WireError::InvalidPointer));
+
+    // Truncated A record (rdlength = 3 instead of 4)
+    let bad_a: [u8; 26] = [
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x03, 1, 2, 3,
+    ];
+    assert!(validate_packet(&bad_a) == Err(WireError::InvalidRdataLength));
+
+    // OPT record placed in Answer section (forbidden by RFC 6891)
+    let bad_opt_section: [u8; 23] = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+    ];
+    assert!(validate_packet(&bad_opt_section) == Err(WireError::OptOutsideAdditional));
+
+    // Trailing garbage after valid empty DNS packet
+    let trailing: [u8; 13] = [0; 13];
+    assert!(validate_packet(&trailing) == Err(WireError::TrailingData));
+}

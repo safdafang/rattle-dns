@@ -1,0 +1,73 @@
+from RattleGenerated.Prelude use Err, Ok, ThisTarget, ⊤
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.dns_name.specs use BytesEqSlice, ValidName, valid_name_transport
+from Rattle.dns_wire.crate.needs use encode_question-returns-clause-encoded_question-goal
+from Rattle.dns_wire.specs use BeU16At
+from native.List use elements, get_or, length, lengths
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+pub encode_question-returns-clause-encoded_question {𝓁} :
+    encode_question-returns-clause-encoded_question-goal {𝓁}
+encode_question-returns-clause-encoded_question known =
+    let pos = known.args.pos in
+    let name = known.args.name.now in
+    let n = length name in
+    let after_name = known.in-Ok.field-0 in
+    let d1 = known.borrow-encode_wire_name.new in
+    let d2 = known.borrow-write_u16_be.new in
+    let d3 = known.borrow-write_u16_be-2.new in
+    let enc_ok = subst (λ r. elim r [
+            Ok next_pos ↦ (next_pos ≡ pos + n)
+                × (next_pos ≤ length known.args.dst.old)
+                × (1 ≤ n)
+                × (n ≤ 255)
+                × ValidName d1 pos n
+                × BytesEqSlice name 0 d1 pos n
+          | Err _ ↦ ⊤
+        ]) known.in-Ok.is known.encode_wire_name.ensures.encoded in
+    let after_eq : after_name ≡ pos + n = enc_ok.0 in
+    let vn1 : ValidName d1 pos n = enc_ok.4 in
+    let eq1 : BytesEqSlice name 0 d1 pos n = enc_ok.5 in
+    let u1 = known.write_u16_be.ensures.unchanged_other in
+    let u2 = known.write_u16_be-2.ensures.unchanged_other in
+    let eq_d1_d3 : BytesEqSlice d1 pos d3 pos n =
+        λ i hi.
+            sym (u1 (pos + i) (λ e. omega only (e, hi, after_eq)) (λ e. omega only (e, hi, after_eq)))
+            ∙ sym (u2 (pos + i) (λ e. omega only (e, hi, after_eq)) (λ e. omega only (e, hi, after_eq))) in
+    let eq_name_d3 : BytesEqSlice name 0 d3 pos n =
+        λ i hi. eq1 i hi ∙ eq_d1_d3 i hi in
+    let len_d3 : length d3 ≡ length known.args.dst.old =
+        known.write_u16_be-2.ensures.dst_len
+        ∙ known.write_u16_be.ensures.dst_len
+        ∙ known.encode_wire_name.ensures.dst_len in
+    let fit_d3 : pos + n + 4 ≤ length d3 =
+        omega only (len_d3, known.len.ensures.value, known.encode_wire_name.ensures.dst_len, known.if-len-lt4.is, after_eq, enc_ok.1) in
+    let vn3 : ValidName d3 pos n = valid_name_transport d1 pos d3 pos n vn1 eq_d1_d3 (omega only (fit_d3)) in
+    let qt_d2 = known.write_u16_be.ensures.written in
+    let qt_d3 : BeU16At d3 (pos + n) known.args.qtype =
+        ( qt_d2.0
+        , omega only (fit_d3)
+        , ap (λ k. get_or d3 k 0) (sym after_eq)
+          ∙ u2 after_name (λ e. omega only (e)) (λ e. omega only (e))
+          ∙ qt_d2.2
+        , ap (λ k. get_or d3 k 0) (omega only (after_eq))
+          ∙ u2 (after_name + 1) (λ e. omega only (e)) (λ e. omega only (e))
+          ∙ qt_d2.3
+        ) in
+    let qc_raw = known.write_u16_be-2.ensures.written in
+    let qc_d3 : BeU16At d3 (pos + n + 2) known.args.qclass =
+        subst (λ o. BeU16At d3 o known.args.qclass) (omega only (after_eq)) qc_raw in
+    ( omega only (after_eq)
+    , omega only (fit_d3, len_d3, after_eq)
+    , ( omega only (fit_d3, ap length known.end-dst)
+      , subst (λ xs. ValidName xs pos n) (sym known.end-dst) vn3
+      , subst (λ xs. BytesEqSlice name 0 xs pos n) (sym known.end-dst) eq_name_d3
+      , subst (λ xs. BeU16At xs (pos + n) known.args.qtype) (sym known.end-dst) qt_d3
+      , subst (λ xs. BeU16At xs (pos + n + 2) known.args.qclass) (sym known.end-dst) qc_d3
+      )
+    )
