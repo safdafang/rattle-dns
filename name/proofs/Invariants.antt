@@ -1,0 +1,128 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dns_name.crate.given use
+    decode_name_in_bounds-given, decode_name_to_text-given, encode_name_from_text-given,
+    encode_wire_name-given, names_equal_case_insensitive-given, skip_name_in_bounds-given,
+    validate_uncompressed_name-given
+from Rattle.dns_name.specs use BytesEqSlice, MAX_NAME_LEN, MAX_POINTER_JUMPS, ValidName, ValidPrefixCont, ValidSuffixAt
+from native.List use get_or, length
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+abbrev pub decode_name_in_bounds {𝓁} : decode_name_in_bounds-given {𝓁, _}
+decode_name_in_bounds = record {
+  decode_labels = λ now.
+      (now.out_len ≤ MAX_NAME_LEN - 1)
+      × (now.out_len ≤ now.out_cap)
+      × (length now.out.old ≡ now.out_cap)
+      × (now.ptr_limit ≤ now.args.start)
+      × (now.jumps ≤ MAX_POINTER_JUMPS)
+      × (now.jumped ≡ false → (now.args.start ≤ now.cur) × (now.cur ≤ now.args.wire_end))
+      × (now.jumped ≡ true → (now.args.start < now.next_pos) × (now.next_pos ≤ now.args.wire_end))
+      × ValidPrefixCont now.out.old 0 now.out_len
+      × ((name_len : ℕ)
+          → ValidName now.args.pkt.now now.args.start name_len
+          → (now.args.start + name_len ≤ now.args.wire_end)
+          → (name_len ≤ now.out_cap)
+          → (now.jumped ≡ false)
+              × (now.jumps ≡ 0)
+              × (now.cur ≡ now.args.start + now.out_len)
+              × (now.out_len < name_len)
+              × ValidSuffixAt now.args.pkt.now now.cur (name_len - now.out_len)
+              × BytesEqSlice now.args.pkt.now now.args.start now.out.old 0 now.out_len);
+  decode_labels-measure = λ now. (MAX_NAME_LEN - now.out_len) + now.ptr_limit;
+  copy_label = λ now.
+      (now.i ≤ now.label_len)
+      × (now.cur + 1 + now.label_len ≤ now.bound)
+      × (now.out_len + 1 + now.label_len ≤ now.out_cap)
+      × (length now.out.old ≡ now.out_cap)
+      × ValidPrefixCont now.out.old 0 now.out_len
+      × (get_or now.out.old now.out_len 0 ≡ now.label_len)
+      × ((k : ℕ) → k < now.i → get_or now.out.old (now.out_len + 1 + k) 0 ≡ get_or now.args.pkt.now (now.cur + 1 + k) 0)
+      × ((name_len : ℕ)
+          → ValidName now.args.pkt.now now.args.start name_len
+          → (now.args.start + name_len ≤ now.args.wire_end)
+          → (name_len ≤ now.out_cap)
+          → BytesEqSlice now.args.pkt.now now.args.start now.out.old 0 now.out_len);
+  copy_label-measure = λ now. now.label_len - now.i;
+}
+
+abbrev pub skip_name_in_bounds {𝓁} : skip_name_in_bounds-given {𝓁, _}
+skip_name_in_bounds = record {
+  skip_labels = λ now.
+      (now.expanded_len ≤ MAX_NAME_LEN - 1)
+      × (now.ptr_limit ≤ now.args.start)
+      × (now.jumps ≤ MAX_POINTER_JUMPS)
+      × (now.jumped ≡ false → (now.args.start ≤ now.cur) × (now.cur ≤ now.args.wire_end))
+      × (now.jumped ≡ true → (now.args.start < now.next_pos) × (now.next_pos ≤ now.args.wire_end));
+  skip_labels-measure = λ now. (MAX_NAME_LEN - now.expanded_len) + now.ptr_limit;
+}
+
+abbrev pub validate_uncompressed_name {𝓁} : validate_uncompressed_name-given {𝓁, _}
+validate_uncompressed_name = record {
+  check_labels = λ now.
+      (now.cur ≤ MAX_NAME_LEN - 1)
+      × (now.cur ≤ now.total_len)
+      × ValidPrefixCont now.args.name.now 0 now.cur;
+  check_labels-measure = λ now. MAX_NAME_LEN - now.cur;
+}
+
+abbrev pub encode_wire_name {𝓁} : encode_wire_name-given {𝓁, _}
+encode_wire_name = record {
+  copy_name = λ now.
+      (now.i ≤ now.n)
+      × (now.args.pos + now.n ≤ length now.args.dst.old)
+      × (length now.dst.old ≡ length now.args.dst.old)
+      × ((k : ℕ) → k < now.args.pos → get_or now.dst.old k 0 ≡ get_or now.args.dst.old k 0)
+      × ((k : ℕ) → k < now.i → get_or now.dst.old (now.args.pos + k) 0 ≡ get_or now.args.name.now k 0);
+  copy_name-measure = λ now. now.n - now.i;
+}
+
+abbrev pub encode_name_from_text {𝓁} : encode_name_from_text-given {𝓁, _}
+encode_name_from_text = record {
+  parse_text = λ now.
+      (now.cur ≤ now.eff_len)
+      × (now.written ≤ MAX_NAME_LEN - 1)
+      × (now.args.pos + now.written ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len)
+      × ((k : ℕ) → k < now.args.pos → get_or now.dst.old k 0 ≡ get_or now.args.dst.old k 0);
+  parse_text-measure = λ now. now.eff_len - now.cur;
+  scan_dot = λ now.
+      (now.label_start ≤ now.cur)
+      × (now.cur ≤ now.eff_len)
+      × (now.written ≤ MAX_NAME_LEN - 1)
+      × (now.args.pos + now.written ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len)
+      × ((k : ℕ) → k < now.args.pos → get_or now.dst.old k 0 ≡ get_or now.args.dst.old k 0);
+  scan_dot-measure = λ now. now.eff_len - now.cur;
+  copy_text_label = λ now.
+      (now.i ≤ now.label_len)
+      × (now.label_start + now.label_len ≤ now.eff_len)
+      × (now.args.pos + now.written + 1 + now.label_len ≤ now.dst_len)
+      × (length now.dst.old ≡ now.dst_len)
+      × ((k : ℕ) → k < now.args.pos → get_or now.dst.old k 0 ≡ get_or now.args.dst.old k 0);
+  copy_text_label-measure = λ now. now.label_len - now.i;
+}
+
+abbrev pub decode_name_to_text {𝓁} : decode_name_to_text-given {𝓁, _}
+decode_name_to_text = record {
+  format_labels = λ now.
+      (now.cur ≤ now.vlen)
+      × (now.out_pos ≤ now.out_cap)
+      × (length now.out.old ≡ now.out_cap);
+  format_labels-measure = λ now. now.vlen - now.cur;
+  copy_out_label = λ now.
+      (now.i ≤ now.label_len)
+      × (now.cur + 1 + now.label_len ≤ now.vlen)
+      × (now.out_pos + now.label_len ≤ now.out_cap)
+      × (length now.out.old ≡ now.out_cap);
+  copy_out_label-measure = λ now. now.label_len - now.i;
+}
+
+abbrev pub names_equal_case_insensitive {𝓁} : names_equal_case_insensitive-given {𝓁, _}
+names_equal_case_insensitive = record {
+  cmp_bytes = λ now. now.i ≤ now.n;
+  cmp_bytes-measure = λ now. now.n - now.i;
+}

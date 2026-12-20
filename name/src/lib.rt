@@ -1,0 +1,653 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation RFC 1035 DNS name decoder, validator, and encoder.
+
+ghost { from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌ };
+ghost { from native.List use get_or, length };
+ghost { from std.List use List };
+
+pub const MAX_LABEL_LEN: usize = 63;
+pub const MAX_NAME_LEN: usize = 255;
+pub const MAX_POINTER_JUMPS: usize = 128;
+
+/// Errors returned during DNS name decoding, validation, or encoding.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum NameError {
+    UnexpectedEof,
+    InvalidLabelType,
+    LabelTooLong,
+    NameTooLong,
+    InvalidPointer,
+    TooManyPointers,
+    OutputTooSmall,
+    EmptyLabel,
+    InvalidName,
+}
+
+/// Result of decoding a DNS wire-format name (possibly containing RFC 1035 compression pointers).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct DecodedName {
+    /// Length of the expanded uncompressed wire name written into `out` (`1..=255`).
+    pub wire_len: usize,
+    /// Offset in the packet immediately following the encoded name (or its first pointer).
+    pub next_pos: usize,
+    /// Number of compression pointer jumps followed (`0..=MAX_POINTER_JUMPS`).
+    pub jumps: usize,
+}
+
+/// Decodes a DNS wire-format name starting at `pkt[start]`, restricting non-jumped reads to
+/// `start..wire_end` and writing the canonical uncompressed wire name into `out`.
+///
+/// Enforces RFC 1035 label (`<= 63`) and name (`<= 255`) limits, rejects invalid label types
+/// (`0x40`/`0x80`), and enforces strictly decreasing compression pointers (`ptr < ptr_limit`),
+/// proving pointer loops impossible.
+pub fn decode_name_in_bounds(
+    pkt: &[u8],
+    start: usize,
+    wire_end: usize,
+    out: &mut [u8],
+) -> Result<DecodedName, NameError>
+    requires { (start ≤ wire_end) × (wire_end ≤ length pkt.now) }
+    ensures out_len { length out.new ≡ length out.old }
+    ensures valid_bounds {
+        elim result [
+            Ok d ↦ (1 ≤ d.wire_len)
+                × (d.wire_len ≤ specs.MAX_NAME_LEN)
+                × (d.wire_len ≤ length out.old)
+                × (start < d.next_pos)
+                × (d.next_pos ≤ wire_end)
+                × (d.jumps ≤ specs.MAX_POINTER_JUMPS)
+                × specs.ValidName out.new 0 d.wire_len
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures round_trip_uncompressed {
+        (name_len : ℕ)
+            → specs.ValidName pkt.now start name_len
+            → (start + name_len ≤ wire_end)
+            → (name_len ≤ length out.old)
+            → elim result [
+                Ok d ↦ (d.wire_len ≡ name_len)
+                    × (d.next_pos ≡ start + name_len)
+                    × (d.jumps ≡ 0)
+                    × specs.BytesEqSlice pkt.now start out.new 0 name_len
+              | Err _ ↦ ⊥
+            ]
+    }
+{
+    let pkt_len = pkt.len();
+    let out_cap = out.len();
+    let mut cur: usize = start;
+    let mut ptr_limit: usize = start;
+    let mut out_len: usize = 0;
+    let mut next_pos: usize = start;
+    let mut jumped: bool = false;
+    let mut jumps: usize = 0;
+
+    'decode_labels: loop {
+        let bound = if jumped { pkt_len } else { wire_end };
+        if cur >= bound {
+            return Err(NameError::UnexpectedEof);
+        }
+        let b = pkt[cur];
+        if b == 0 {
+            if out_len >= MAX_NAME_LEN {
+                return Err(NameError::NameTooLong);
+            }
+            if out_len >= out_cap {
+                return Err(NameError::OutputTooSmall);
+            }
+            out[out_len] = 0u8;
+            let final_next = if jumped { next_pos } else { cur + 1 };
+            return Ok(DecodedName {
+                wire_len: out_len + 1,
+                next_pos: final_next,
+                jumps,
+            });
+        } else if b <= 63 {
+            let label_len = b as usize;
+            let step = 1 + label_len;
+            if step > bound - cur {
+                return Err(NameError::UnexpectedEof);
+            }
+            if step > MAX_NAME_LEN - 1 - out_len {
+                return Err(NameError::NameTooLong);
+            }
+            if step > out_cap - out_len {
+                return Err(NameError::OutputTooSmall);
+            }
+            out[out_len] = b;
+            let mut i: usize = 0;
+            'copy_label: while i < label_len {
+                out[out_len + 1 + i] = pkt[cur + 1 + i];
+                i += 1;
+            }
+            cur += step;
+            out_len += step;
+        } else if b >= 192 {
+            if bound - cur < 2 {
+                return Err(NameError::UnexpectedEof);
+            }
+            if jumps >= MAX_POINTER_JUMPS {
+                return Err(NameError::TooManyPointers);
+            }
+            let hi = (b - 192) as usize;
+            let lo = pkt[cur + 1] as usize;
+            let ptr = hi * 256 + lo;
+            if ptr >= ptr_limit || ptr >= pkt_len {
+                return Err(NameError::InvalidPointer);
+            }
+            if !jumped {
+                next_pos = cur + 2;
+                jumped = true;
+            }
+            ptr_limit = ptr;
+            cur = ptr;
+            jumps += 1;
+        } else {
+            return Err(NameError::InvalidLabelType);
+        }
+    }
+}
+
+/// Decodes a DNS wire-format name from `pkt` starting at `start` into `out`.
+pub fn decode_name(
+    pkt: &[u8],
+    start: usize,
+    out: &mut [u8],
+) -> Result<DecodedName, NameError>
+    ensures out_len { length out.new ≡ length out.old }
+    ensures valid_bounds {
+        elim result [
+            Ok d ↦ (1 ≤ d.wire_len)
+                × (d.wire_len ≤ specs.MAX_NAME_LEN)
+                × (d.wire_len ≤ length out.old)
+                × (start < d.next_pos)
+                × (d.next_pos ≤ length pkt.now)
+                × (d.jumps ≤ specs.MAX_POINTER_JUMPS)
+                × specs.ValidName out.new 0 d.wire_len
+          | Err _ ↦ ⊤
+        ]
+    }
+    ensures round_trip_uncompressed {
+        (name_len : ℕ)
+            → specs.ValidName pkt.now start name_len
+            → (name_len ≤ length out.old)
+            → elim result [
+                Ok d ↦ (d.wire_len ≡ name_len)
+                    × (d.next_pos ≡ start + name_len)
+                    × (d.jumps ≡ 0)
+                    × specs.BytesEqSlice pkt.now start out.new 0 name_len
+              | Err _ ↦ ⊥
+            ]
+    }
+{
+    let pkt_len = pkt.len();
+    if start >= pkt_len {
+        return Err(NameError::UnexpectedEof);
+    }
+    decode_name_in_bounds(pkt, start, pkt_len, out)
+}
+
+/// Validates a DNS wire-format name starting at `pkt[start]` within `start..wire_end`
+/// (following and validating any compression pointer chain) without writing to an output buffer.
+/// Returns the offset immediately after the name (or its first compression pointer).
+pub fn skip_name_in_bounds(
+    pkt: &[u8],
+    start: usize,
+    wire_end: usize,
+) -> Result<usize, NameError>
+    requires { (start ≤ wire_end) × (wire_end ≤ length pkt.now) }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (start < next_pos) × (next_pos ≤ wire_end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let pkt_len = pkt.len();
+    let mut cur: usize = start;
+    let mut ptr_limit: usize = start;
+    let mut expanded_len: usize = 0;
+    let mut next_pos: usize = start;
+    let mut jumped: bool = false;
+    let mut jumps: usize = 0;
+
+    'skip_labels: loop {
+        let bound = if jumped { pkt_len } else { wire_end };
+        if cur >= bound {
+            return Err(NameError::UnexpectedEof);
+        }
+        let b = pkt[cur];
+        if b == 0 {
+            if expanded_len >= MAX_NAME_LEN {
+                return Err(NameError::NameTooLong);
+            }
+            let final_next = if jumped { next_pos } else { cur + 1 };
+            return Ok(final_next);
+        } else if b <= 63 {
+            let label_len = b as usize;
+            let step = 1 + label_len;
+            if step > bound - cur {
+                return Err(NameError::UnexpectedEof);
+            }
+            if step > MAX_NAME_LEN - 1 - expanded_len {
+                return Err(NameError::NameTooLong);
+            }
+            cur += step;
+            expanded_len += step;
+        } else if b >= 192 {
+            if bound - cur < 2 {
+                return Err(NameError::UnexpectedEof);
+            }
+            if jumps >= MAX_POINTER_JUMPS {
+                return Err(NameError::TooManyPointers);
+            }
+            let hi = (b - 192) as usize;
+            let lo = pkt[cur + 1] as usize;
+            let ptr = hi * 256 + lo;
+            if ptr >= ptr_limit || ptr >= pkt_len {
+                return Err(NameError::InvalidPointer);
+            }
+            if !jumped {
+                next_pos = cur + 2;
+                jumped = true;
+            }
+            ptr_limit = ptr;
+            cur = ptr;
+            jumps += 1;
+        } else {
+            return Err(NameError::InvalidLabelType);
+        }
+    }
+}
+
+/// Validates a DNS wire-format name starting at `pkt[start]` and returns the offset after it.
+pub fn skip_name(pkt: &[u8], start: usize) -> Result<usize, NameError>
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (start < next_pos) × (next_pos ≤ length pkt.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let pkt_len = pkt.len();
+    if start >= pkt_len {
+        return Err(NameError::UnexpectedEof);
+    }
+    skip_name_in_bounds(pkt, start, pkt_len)
+}
+
+/// Validates that `name` starts with a canonical uncompressed RFC 1035 wire-format DNS name
+/// (every label `1..=63` bytes, total wire length `1..=255`, terminated by `0x00`, no pointers).
+/// Returns the exact wire length of the name.
+pub fn validate_uncompressed_name(name: &[u8]) -> Result<usize, NameError>
+    ensures valid {
+        elim result [
+            Ok nlen ↦ (1 ≤ nlen)
+                × (nlen ≤ specs.MAX_NAME_LEN)
+                × (nlen ≤ length name.now)
+                × specs.ValidName name.now 0 nlen
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let total_len = name.len();
+    let mut cur: usize = 0;
+
+    'check_labels: loop {
+        if cur >= total_len {
+            return Err(NameError::UnexpectedEof);
+        }
+        let b = name[cur];
+        if b == 0 {
+            if cur >= MAX_NAME_LEN {
+                return Err(NameError::NameTooLong);
+            }
+            return Ok(cur + 1);
+        } else if b <= 63 {
+            let label_len = b as usize;
+            let step = 1 + label_len;
+            if step > total_len - cur {
+                return Err(NameError::UnexpectedEof);
+            }
+            if step > MAX_NAME_LEN - 1 - cur {
+                return Err(NameError::NameTooLong);
+            }
+            cur += step;
+        } else {
+            return Err(NameError::InvalidLabelType);
+        }
+    }
+}
+
+/// Validates that `name` is an exact canonical uncompressed DNS wire name and writes it
+/// into `dst[pos..]`. Returns `pos + name.len()`.
+pub fn encode_wire_name(
+    name: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, NameError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures unchanged_prefix {
+        (k : ℕ) → k < pos → get_or dst.new k 0 ≡ get_or dst.old k 0
+    }
+    ensures encoded {
+        elim result [
+            Ok next_pos ↦ (next_pos ≡ pos + length name.now)
+                × (next_pos ≤ length dst.old)
+                × (1 ≤ length name.now)
+                × (length name.now ≤ specs.MAX_NAME_LEN)
+                × specs.ValidName dst.new pos (length name.now)
+                × specs.BytesEqSlice name.now 0 dst.new pos (length name.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let vlen = match validate_uncompressed_name(name) {
+        Ok(l) => l,
+        Err(e) => return Err(e),
+    };
+    let n = name.len();
+    if vlen != n {
+        return Err(NameError::InvalidName);
+    }
+    if n > dst.len() - pos {
+        return Err(NameError::OutputTooSmall);
+    }
+    let mut i: usize = 0;
+    'copy_name: while i < n {
+        dst[pos + i] = name[i];
+        i += 1;
+    }
+    Ok(pos + n)
+}
+
+/// Encodes an ASCII domain name (such as `"www.example.com"`, `"www.example.com."`, or `"."`)
+/// into canonical uncompressed RFC 1035 wire format at `dst[pos..]`.
+pub fn encode_name_from_text(
+    text: &[u8],
+    dst: &mut [u8],
+    pos: usize,
+) -> Result<usize, NameError>
+    requires { pos ≤ length dst.old }
+    ensures dst_len { length dst.new ≡ length dst.old }
+    ensures unchanged_prefix {
+        (k : ℕ) → k < pos → get_or dst.new k 0 ≡ get_or dst.old k 0
+    }
+    ensures bounds {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos)
+                × (next_pos - pos ≤ specs.MAX_NAME_LEN)
+                × (next_pos ≤ length dst.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let dst_len = dst.len();
+    let tlen = text.len();
+    if tlen == 0 || (tlen == 1 && text[0] == b'.') {
+        if pos >= dst_len {
+            return Err(NameError::OutputTooSmall);
+        }
+        dst[pos] = 0u8;
+        return Ok(pos + 1);
+    }
+
+    let eff_len = if text[tlen - 1] == b'.' { tlen - 1 } else { tlen };
+    if eff_len == 0 {
+        return Err(NameError::EmptyLabel);
+    }
+
+    let mut cur: usize = 0;
+    let mut written: usize = 0;
+
+    'parse_text: while cur < eff_len {
+        let label_start = cur;
+        'scan_dot: while cur < eff_len && text[cur] != b'.' {
+            cur += 1;
+        }
+        let label_len = cur - label_start;
+        if label_len == 0 {
+            return Err(NameError::EmptyLabel);
+        }
+        if label_len > MAX_LABEL_LEN {
+            return Err(NameError::LabelTooLong);
+        }
+        let step = 1 + label_len;
+        if step > MAX_NAME_LEN - 1 - written {
+            return Err(NameError::NameTooLong);
+        }
+        if step > dst_len - (pos + written) {
+            return Err(NameError::OutputTooSmall);
+        }
+        dst[pos + written] = label_len as u8;
+        let mut i: usize = 0;
+        'copy_text_label: while i < label_len {
+            dst[pos + written + 1 + i] = text[label_start + i];
+            i += 1;
+        }
+        written += step;
+        if cur < eff_len {
+            // Skip '.' separator; reject trailing empty label inside eff_len
+            cur += 1;
+            if cur == eff_len {
+                return Err(NameError::EmptyLabel);
+            }
+        }
+    }
+
+    if written >= MAX_NAME_LEN {
+        return Err(NameError::NameTooLong);
+    }
+    if pos + written >= dst_len {
+        return Err(NameError::OutputTooSmall);
+    }
+    dst[pos + written] = 0u8;
+    Ok(pos + written + 1)
+}
+
+/// Converts a validated uncompressed DNS wire-format name into dotted ASCII text in `out`.
+/// Root name `[0x00]` formats as `"."`.
+pub fn decode_name_to_text(
+    wire_name: &[u8],
+    out: &mut [u8],
+) -> Result<usize, NameError>
+    ensures out_len { length out.new ≡ length out.old }
+    ensures bounds {
+        elim result [
+            Ok n ↦ n ≤ length out.old
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let vlen = match validate_uncompressed_name(wire_name) {
+        Ok(l) => l,
+        Err(e) => return Err(e),
+    };
+    if vlen != wire_name.len() {
+        return Err(NameError::InvalidName);
+    }
+    let out_cap = out.len();
+    if vlen == 1 {
+        if out_cap < 1 {
+            return Err(NameError::OutputTooSmall);
+        }
+        out[0] = b'.';
+        return Ok(1);
+    }
+
+    let mut cur: usize = 0;
+    let mut out_pos: usize = 0;
+    'format_labels: while cur < vlen {
+        let b = wire_name[cur];
+        if b == 0 {
+            return Ok(out_pos);
+        }
+        let label_len = b as usize;
+        if label_len > MAX_LABEL_LEN || 1 + label_len > vlen - cur {
+            return Err(NameError::InvalidName);
+        }
+        if out_pos > 0 {
+            if out_pos >= out_cap {
+                return Err(NameError::OutputTooSmall);
+            }
+            out[out_pos] = b'.';
+            out_pos += 1;
+        }
+        if label_len > out_cap - out_pos {
+            return Err(NameError::OutputTooSmall);
+        }
+        let mut i: usize = 0;
+        'copy_out_label: while i < label_len {
+            out[out_pos + i] = wire_name[cur + 1 + i];
+            i += 1;
+        }
+        out_pos += label_len;
+        cur += 1 + label_len;
+    }
+    Ok(out_pos)
+}
+
+#[inline]
+fn to_ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// Compares two uncompressed DNS wire-format names using RFC 1035 ASCII case-insensitive equality.
+pub fn names_equal_case_insensitive(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'cmp_bytes: while i < n {
+        if to_ascii_lower(a[i]) != to_ascii_lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[test]
+#[partial]
+fn test_name_encode_decode_and_compression() {
+    // Text <-> wire round-trip
+    let mut wire = [0u8; 255];
+    let wlen = match encode_name_from_text(b"www.example.com", &mut wire, 0) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(wlen == 17);
+    assert!(&wire[0..17] == b"\x03www\x07example\x03com\x00");
+
+    let mut text = [0u8; 255];
+    let tlen = match decode_name_to_text(&wire[0..wlen], &mut text) {
+        Ok(n) => n,
+        Err(_) => {
+            assert!(false);
+            0
+        }
+    };
+    assert!(tlen == 15);
+    assert!(&text[0..tlen] == b"www.example.com");
+
+    // Root name
+    let rlen = encode_name_from_text(b".", &mut wire, 0);
+    assert!(rlen == Ok(1));
+    assert!(wire[0] == 0);
+    assert!(decode_name_to_text(&wire[0..1], &mut text) == Ok(1));
+    assert!(text[0] == b'.');
+
+    // Multi-level compression pointer chain:
+    // offset 0: \x03com\x00 (bytes 0..5)
+    // offset 5: \x07example\xC0\x00 (bytes 5..15)
+    // offset 15: \x03www\xC0\x05 (bytes 15..21)
+    let pkt: [u8; 21] = [
+        3, b'c', b'o', b'm', 0,
+        7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0xC0, 0x00,
+        3, b'w', b'w', b'w', 0xC0, 0x05,
+    ];
+    let mut out = [0u8; 255];
+    let d = match decode_name(&pkt, 15, &mut out) {
+        Ok(v) => v,
+        Err(_) => {
+            assert!(false);
+            DecodedName { wire_len: 0, next_pos: 0, jumps: 0 }
+        }
+    };
+    assert!(d.wire_len == 17);
+    assert!(d.next_pos == 21);
+    assert!(d.jumps == 2);
+    assert!(&out[0..17] == b"\x03www\x07example\x03com\x00");
+    assert!(skip_name(&pkt, 15) == Ok(21));
+}
+
+#[test]
+#[partial]
+fn test_name_hostile_loops_and_rfc1035_limits() {
+    let mut out = [0u8; 255];
+
+    // Self-pointer at offset 12 (0xC0 0x0C)
+    let mut self_ptr = [0u8; 14];
+    self_ptr[12] = 0xC0;
+    self_ptr[13] = 0x0C;
+    assert!(decode_name(&self_ptr, 12, &mut out) == Err(NameError::InvalidPointer));
+    assert!(skip_name(&self_ptr, 12) == Err(NameError::InvalidPointer));
+
+    // 2-cycle loop: offset 12 -> 14, offset 14 -> 12
+    let mut two_cycle = [0u8; 16];
+    two_cycle[12] = 0xC0;
+    two_cycle[13] = 0x0E;
+    two_cycle[14] = 0xC0;
+    two_cycle[15] = 0x0C;
+    assert!(decode_name(&two_cycle, 12, &mut out) == Err(NameError::InvalidPointer));
+    assert!(decode_name(&two_cycle, 14, &mut out) == Err(NameError::InvalidPointer));
+
+    // Forward pointer: offset 12 -> 16 where valid name sits
+    let mut fwd = [0u8; 20];
+    fwd[12] = 0xC0;
+    fwd[13] = 0x10;
+    fwd[16] = 1;
+    fwd[17] = b'a';
+    fwd[18] = 0;
+    assert!(decode_name(&fwd, 12, &mut out) == Err(NameError::InvalidPointer));
+
+    // Invalid label prefixes 0x40 and 0x80
+    assert!(decode_name(&[0x40, b'a', 0], 0, &mut out) == Err(NameError::InvalidLabelType));
+    assert!(decode_name(&[0x80, b'a', 0], 0, &mut out) == Err(NameError::InvalidLabelType));
+    assert!(decode_name(&[0x41, b'a', 0], 0, &mut out) == Err(NameError::InvalidLabelType));
+
+    // Exact maximum valid name: 63 + 63 + 63 + 61 labels => 64 + 64 + 64 + 62 + 1 = 255 bytes
+    let mut max_name = [b'a'; 255];
+    max_name[0] = 63;
+    max_name[64] = 63;
+    max_name[128] = 63;
+    max_name[192] = 61;
+    max_name[254] = 0;
+    let d_max = decode_name(&max_name, 0, &mut out);
+    assert!(d_max == Ok(DecodedName { wire_len: 255, next_pos: 255, jumps: 0 }));
+
+    // 256-byte name rejected (exceeds RFC 1035 255-byte limit)
+    let mut over_name = [b'a'; 256];
+    over_name[0] = 63;
+    over_name[64] = 63;
+    over_name[128] = 63;
+    over_name[192] = 62;
+    over_name[255] = 0;
+    assert!(decode_name(&over_name, 0, &mut out) == Err(NameError::NameTooLong));
+
+    // Label of 64 bytes in text rejected
+    let long_label = [b'x'; 64];
+    assert!(encode_name_from_text(&long_label, &mut out, 0) == Err(NameError::LabelTooLong));
+}

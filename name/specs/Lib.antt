@@ -1,0 +1,269 @@
+-- Formal specifications and theorems for RFC 1035 DNS name decoding, validation, and encoding.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt
+from native.List use get_or, length
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub MAX_LABEL_LEN : ℕ
+MAX_LABEL_LEN = 63
+
+abbrev pub MAX_NAME_LEN : ℕ
+MAX_NAME_LEN = 255
+
+abbrev pub MAX_POINTER_JUMPS : ℕ
+MAX_POINTER_JUMPS = 128
+
+-- Bytewise equality of slice `a[a_off .. a_off + n]` and `b[b_off .. b_off + n]`.
+abbrev pub BytesEqSlice : List ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+BytesEqSlice a a_off b b_off n =
+    (i : ℕ) → i < n → get_or a (a_off + i) 0 ≡ get_or b (b_off + i) 0
+
+pub bytes_eq_slice_refl : (a : List ℕ) (off n : ℕ) → BytesEqSlice a off a off n
+bytes_eq_slice_refl a off n i hi = refl
+
+pub bytes_eq_slice_sym : (a : List ℕ) (ao : ℕ) (b : List ℕ) (bo n : ℕ)
+    → BytesEqSlice a ao b bo n
+    → BytesEqSlice b bo a ao n
+bytes_eq_slice_sym a ao b bo n h i hi = sym (h i hi)
+
+pub bytes_eq_slice_trans : (a : List ℕ) (ao : ℕ) (b : List ℕ) (bo : ℕ) (c : List ℕ) (co n : ℕ)
+    → BytesEqSlice a ao b bo n
+    → BytesEqSlice b bo c co n
+    → BytesEqSlice a ao c co n
+bytes_eq_slice_trans a ao b bo c co n hab hbc i hi = hab i hi ∙ hbc i hi
+
+-- Strict descending chain of compression pointer targets: every jump target is strictly
+-- smaller than the previous pointer limit (`chain (suc i) < chain i`).
+abbrev pub StrictDescendingChain : (ℕ → ℕ) → ℕ → Type 0
+StrictDescendingChain chain steps = (i : ℕ) → i < steps → chain (suc i) < chain i
+
+-- Any later target in a strictly descending pointer chain is strictly smaller than any earlier one.
+pub strict_descending_lt : (chain : ℕ → ℕ) (steps : ℕ)
+    → StrictDescendingChain chain steps
+    → (i j : ℕ) → i < j → j ≤ steps
+    → chain j < chain i
+strict_descending_lt chain zero h i j hij hj = absurd (omega only (hij, hj))
+strict_descending_lt chain (suc s) h i zero hij hj = absurd (omega only (hij))
+strict_descending_lt chain (suc s) h i (suc j) hij hj =
+    let step_j : chain (suc j) < chain j = h j (omega only (hj)) in
+    -- Either i == j or i < j
+    elim (dec_lt i j) [
+      | yes hlt ↦
+          let ih = strict_descending_lt chain s (λ k hk. h k (omega only (hk))) i j hlt (omega only (hj)) in
+          omega only (step_j, ih)
+      | no hge ↦
+          let eq_ij : j ≡ i = omega only (hij, hge) in
+          let step_i : chain (suc j) < chain i = subst (λ k. chain (suc j) < chain k) eq_ij step_j in
+          step_i
+    ]
+
+-- Theorem: no DNS compression pointer loop (of any length >= 1) can occur when each jump
+-- enforces `ptr < ptr_limit`.
+pub no_pointer_loop : (chain : ℕ → ℕ) (steps : ℕ)
+    → StrictDescendingChain chain steps
+    → (i j : ℕ) → i < j → j ≤ steps
+    → chain j ≡ chain i
+    → ⊥
+no_pointer_loop chain steps h i j hij hj heq =
+    let hlt = strict_descending_lt chain steps h i j hij hj in
+    omega only (hlt, heq)
+
+-- Corollary: self-pointer (e.g. 0xC0 0x0C at offset 12) is rejected.
+pub no_self_pointer : (cur ptr : ℕ) → ptr < cur → ptr ≡ cur → ⊥
+no_self_pointer cur ptr hlt heq = omega only (hlt, heq)
+
+-- Corollary: 2-cycle pointer loop (a -> b -> a) is impossible.
+pub no_two_cycle : (a b : ℕ) → b < a → a < b → ⊥
+no_two_cycle a b hba hab = omega only (hba, hab)
+
+-- Corollary: any strictly descending pointer chain starting at `chain 0` terminates in at most `chain 0` jumps.
+pub pointer_chain_bounded : (chain : ℕ → ℕ) (steps : ℕ)
+    → StrictDescendingChain chain steps
+    → chain steps + steps ≤ chain 0
+pointer_chain_bounded chain zero h = omega
+pointer_chain_bounded chain (suc s) h =
+    let ih = pointer_chain_bounded chain s (λ k hk. h k (omega only (hk))) in
+    let step = h s (omega) in
+    omega only (ih, step)
+
+-- Inductive specification of an uncompressed RFC 1035 DNS wire name starting at `buf[off]`,
+-- consisting of `labels` non-empty labels (each of length 1..=63) followed by a terminating `0x00`,
+-- occupying exactly `len` bytes in `buf`.
+unfoldable pub valid_name_labels : List ℕ → ℕ → ℕ → ℕ → Type 0
+valid_name_labels buf off zero len =
+    (len ≡ 1) × (off + 1 ≤ length buf) × (get_or buf off 0 ≡ 0)
+valid_name_labels buf off (suc k) len =
+    (1 ≤ get_or buf off 0)
+    × (get_or buf off 0 ≤ MAX_LABEL_LEN)
+    × (1 + get_or buf off 0 < len)
+    × (off + len ≤ length buf)
+    × valid_name_labels buf (off + 1 + get_or buf off 0) k (len - (1 + get_or buf off 0))
+
+-- Existential wrapper certifying that `buf[off .. off + len]` is a valid uncompressed RFC 1035 name
+-- with total wire length `1 <= len <= 255` and every label length `1 <= l <= 63`.
+pub record ValidName (buf : List ℕ) (off : ℕ) (len : ℕ) : Type 0 where
+    pub labels : ℕ
+    pub len_pos : 1 ≤ len
+    pub len_le : len ≤ MAX_NAME_LEN
+    pub valid : valid_name_labels buf off labels len
+
+-- Remaining valid suffix of an uncompressed DNS wire name starting at `buf[off]` with length `rem`.
+pub record ValidSuffixAt (buf : List ℕ) (off : ℕ) (rem : ℕ) : Type 0 where
+    pub labels : ℕ
+    pub valid : valid_name_labels buf off labels rem
+
+-- Every valid uncompressed name fits in `buf`, has length >= 2*k + 1 >= 1, and starts with a byte <= 63.
+pub valid_name_labels_bounds : (buf : List ℕ) (off k len : ℕ)
+    → valid_name_labels buf off k len
+    → (1 ≤ len) × (off + len ≤ length buf) × (2 * k + 1 ≤ len) × (get_or buf off 0 ≤ MAX_LABEL_LEN)
+unfolding valid_name_labels
+valid_name_labels_bounds buf off zero len h =
+    (omega only (h.0), omega only (h.0, h.1), omega only (h.0), omega only (h.2))
+valid_name_labels_bounds buf off (suc k) len h =
+    let ih = valid_name_labels_bounds buf (off + 1 + get_or buf off 0) k (len - (1 + get_or buf off 0)) h.4 in
+    ( omega only (h.0, h.2)
+    , h.3
+    , omega only (h.0, h.2, ih.2)
+    , h.1
+    )
+
+-- Transport `valid_name_labels` across byte-equal slices.
+pub valid_name_labels_transport : (a : List ℕ) (ao : ℕ) (b : List ℕ) (bo k len : ℕ)
+    → valid_name_labels a ao k len
+    → BytesEqSlice a ao b bo len
+    → bo + len ≤ length b
+    → valid_name_labels b bo k len
+unfolding valid_name_labels
+valid_name_labels_transport a ao b bo zero len h heq hfit =
+    let b0 : get_or a (ao + 0) 0 ≡ get_or b (bo + 0) 0 = heq 0 (omega only (h.0)) in
+    let eq0 : get_or b bo 0 ≡ 0 =
+        ap (λ idx. get_or b idx 0) (omega)
+        ∙ sym b0
+        ∙ ap (λ idx. get_or a idx 0) (omega)
+        ∙ h.2 in
+    (h.0, omega only (h.0, hfit), eq0)
+valid_name_labels_transport a ao b bo (suc k) len h heq hfit =
+    let b0 : get_or a (ao + 0) 0 ≡ get_or b (bo + 0) 0 = heq 0 (omega only (h.0, h.2)) in
+    let l_eq : get_or b bo 0 ≡ get_or a ao 0 =
+        ap (λ idx. get_or b idx 0) (omega)
+        ∙ sym b0
+        ∙ ap (λ idx. get_or a idx 0) (omega) in
+    let la = get_or a ao 0 in
+    let lb = get_or b bo 0 in
+    let heq_rest : BytesEqSlice a (ao + 1 + la) b (bo + 1 + la) (len - (1 + la)) =
+        λ i hi.
+            let idx_a : ao + 1 + la + i ≡ ao + (1 + la + i) = omega in
+            let idx_b : bo + 1 + la + i ≡ bo + (1 + la + i) = omega in
+            ap (λ x. get_or a x 0) idx_a
+            ∙ heq (1 + la + i) (omega only (hi, h.2))
+            ∙ ap (λ x. get_or b x 0) (sym idx_b) in
+    let ih_a = valid_name_labels_transport a (ao + 1 + la) b (bo + 1 + la) k (len - (1 + la))
+        h.4 heq_rest (omega only (hfit, h.2)) in
+    let ih_b : valid_name_labels b (bo + 1 + lb) k (len - (1 + lb)) =
+        subst (λ l. valid_name_labels b (bo + 1 + l) k (len - (1 + l))) (sym l_eq) ih_a in
+    ( omega only (l_eq, h.0)
+    , omega only (l_eq, h.1)
+    , omega only (l_eq, h.2)
+    , hfit
+    , ih_b
+    )
+
+pub valid_name_transport : (a : List ℕ) (ao : ℕ) (b : List ℕ) (bo len : ℕ)
+    → ValidName a ao len
+    → BytesEqSlice a ao b bo len
+    → bo + len ≤ length b
+    → ValidName b bo len
+valid_name_transport a ao b bo len vn heq hfit = record {
+    labels = vn.labels;
+    len_pos = vn.len_pos;
+    len_le = vn.len_le;
+    valid = valid_name_labels_transport a ao b bo vn.labels len vn.valid heq hfit;
+}
+
+-- CPS-style prefix validity for building a ValidName left-to-right during decoding/validation:
+-- any valid suffix placed at `buf[cur..]` combines with the already-checked prefix `buf[start..cur]`
+-- into a full `ValidName` starting at `start`.
+abbrev pub ValidPrefixCont : List ℕ → ℕ → ℕ → Type 0
+ValidPrefixCont prefix_buf start written =
+    (buf : List ℕ)
+    → BytesEqSlice prefix_buf start buf start written
+    → (k rem : ℕ)
+    → valid_name_labels buf (start + written) k rem
+    → (written + rem ≤ MAX_NAME_LEN)
+    → ValidName buf start (written + rem)
+
+-- Empty prefix continuation (written == 0).
+pub valid_prefix_cont_init : (buf : List ℕ) (start : ℕ) → ValidPrefixCont buf start 0
+valid_prefix_cont_init prefix_buf start buf heq k rem hv hle =
+    let hv0 : valid_name_labels buf start k rem =
+        subst (λ o. valid_name_labels buf o k rem) (omega) hv in
+    let bnds = valid_name_labels_bounds buf start k rem hv0 in
+    let vn0 : ValidName buf start rem = record {
+        labels = k;
+        len_pos = bnds.0;
+        len_le = omega only (hle);
+        valid = hv0;
+    } in
+    subst (λ l. ValidName buf start l) (omega) vn0
+
+-- Extending a prefix continuation by one validated label of length `l` (1 <= l <= 63) at `start + written`.
+pub valid_prefix_cont_step : (old_buf new_buf : List ℕ) (start written l : ℕ)
+    → ValidPrefixCont old_buf start written
+    → BytesEqSlice old_buf start new_buf start written
+    → (1 ≤ l) × (l ≤ MAX_LABEL_LEN)
+    → get_or new_buf (start + written) 0 ≡ l
+    → ValidPrefixCont new_buf start (written + 1 + l)
+unfolding valid_name_labels
+valid_prefix_cont_step old_buf new_buf start written l cont heq_old hl hbyte buf heq_new k rem hv hle =
+    let heq_old_buf : BytesEqSlice old_buf start buf start written =
+        λ i hi. heq_old i hi ∙ heq_new i (omega only (hi)) in
+    let hbyte_buf : get_or buf (start + written) 0 ≡ l =
+        sym (heq_new written (omega)) ∙ hbyte in
+    let hv_bnds = valid_name_labels_bounds buf (start + (written + 1 + l)) k rem hv in
+    let step_off : start + written + 1 + get_or buf (start + written) 0 ≡ start + (written + 1 + l) =
+        omega only (hbyte_buf) in
+    let step_rem : (1 + l + rem) - (1 + get_or buf (start + written) 0) ≡ rem =
+        omega only (hbyte_buf) in
+    let hv_shifted : valid_name_labels buf (start + written + 1 + get_or buf (start + written) 0) k
+            ((1 + l + rem) - (1 + get_or buf (start + written) 0)) =
+        subst (λ o. valid_name_labels buf o k ((1 + l + rem) - (1 + get_or buf (start + written) 0)))
+          (sym step_off)
+          (subst (λ r. valid_name_labels buf (start + (written + 1 + l)) k r) (sym step_rem) hv) in
+    let hv_step : valid_name_labels buf (start + written) (suc k) (1 + l + rem) =
+        ( omega only (hbyte_buf, hl.0)
+        , omega only (hbyte_buf, hl.1)
+        , omega only (hbyte_buf, hv_bnds.0)
+        , omega only (hv_bnds.1)
+        , hv_shifted
+        ) in
+    let res = cont buf heq_old_buf (suc k) (1 + l + rem) hv_step (omega only (hle)) in
+    subst (λ total. ValidName buf start total) (omega) res
+
+-- Closing a prefix continuation upon writing/observing the terminating `0x00` at `start + written`.
+pub valid_prefix_cont_finish : (buf : List ℕ) (start written : ℕ)
+    → ValidPrefixCont buf start written
+    → (start + written + 1 ≤ length buf)
+    → (written + 1 ≤ MAX_NAME_LEN)
+    → get_or buf (start + written) 0 ≡ 0
+    → ValidName buf start (written + 1)
+unfolding valid_name_labels
+valid_prefix_cont_finish buf start written cont hfit hle hzero =
+    cont buf (bytes_eq_slice_refl buf start written) zero 1 (refl, hfit, hzero) hle
+
+-- Formal round-trip soundness theorem: if encoding `raw` places a valid uncompressed name in `pkt[pos..]`
+-- equal byte-for-byte to `raw`, and decoding returns `wire_len == length raw` with `out[0..wire_len]`
+-- equal to `pkt[pos..pos+wire_len]`, then `out` equals `raw` byte-for-byte.
+pub name_round_trip_sound : (raw pkt out : List ℕ) (pos wire_len : ℕ)
+    → ValidName pkt pos (length raw)
+    → BytesEqSlice raw 0 pkt pos (length raw)
+    → (wire_len ≡ length raw)
+    → BytesEqSlice pkt pos out 0 wire_len
+    → (wire_len ≡ length raw) × BytesEqSlice out 0 raw 0 (length raw)
+name_round_trip_sound raw pkt out pos wire_len _ henc hlen hdec =
+    ( hlen
+    , λ i hi.
+        sym (hdec i (omega only (hlen, hi)))
+        ∙ sym (henc i hi)
+    )

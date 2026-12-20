@@ -1,0 +1,512 @@
+from RattleGenerated.Prelude use Err, Ok, ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.dns_name.crate.needs use
+    decode_name-returns-clause-round_trip_uncompressed-goal,
+    decode_name-returns-then-start-pkt_len-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-decode_labels-init-goal,
+    decode_name_in_bounds-decode_labels-preserved-goal,
+    decode_name_in_bounds-returns-else-b-ge192-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-returns-then-b-eq0-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-returns-then-b-eq0-clause-valid_bounds-goal,
+    decode_name_in_bounds-returns-then-bound-lt2-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-returns-then-out_len-ge255-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-returns-then-ptr-pkt_len-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-returns-then-step-bound-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-returns-then-step-clause-round_trip_uncompressed-goal,
+    decode_name_in_bounds-returns-then-step-out_cap-clause-round_trip_uncompressed-goal,
+    encode_wire_name-returns-clause-encoded-goal,
+    validate_uncompressed_name-check_labels-init-goal,
+    validate_uncompressed_name-check_labels-preserved-goal,
+    validate_uncompressed_name-returns-then-b-eq0-clause-valid-goal
+from Rattle.dns_name.specs use
+    BytesEqSlice, MAX_LABEL_LEN, MAX_NAME_LEN, ValidName, ValidPrefixCont, ValidSuffixAt,
+    bytes_eq_slice_refl, valid_name_labels, valid_name_labels_bounds, valid_name_transport,
+    valid_prefix_cont_finish, valid_prefix_cont_init, valid_prefix_cont_step
+from native.Decide use dec_lt
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne,
+    get_or-set_same, length, length-set, lengths, set
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
+elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
+
+suffix_byte_le63 : (buf : List ℕ) (off rem : ℕ) → ValidSuffixAt buf off rem → get_or buf off 0 ≤ MAX_LABEL_LEN
+suffix_byte_le63 buf off rem vs =
+    (valid_name_labels_bounds buf off vs.labels rem vs.valid).3
+
+suffix_at_zero_aux : (buf : List ℕ) (off k rem : ℕ) → valid_name_labels buf off k rem → get_or buf off 0 ≡ 0 → rem ≡ 1
+unfolding valid_name_labels
+suffix_at_zero_aux buf off zero rem h hz = h.0
+suffix_at_zero_aux buf off (suc k) rem h hz = absurd (omega only (h.0, hz))
+
+suffix_at_zero : (buf : List ℕ) (off rem : ℕ) → ValidSuffixAt buf off rem → get_or buf off 0 ≡ 0 → rem ≡ 1
+suffix_at_zero buf off rem vs hz = suffix_at_zero_aux buf off vs.labels rem vs.valid hz
+
+suffix_at_pos_aux : (buf : List ℕ) (off k rem : ℕ)
+    → valid_name_labels buf off k rem
+    → ¬ (get_or buf off 0 ≡ 0)
+    → (1 ≤ get_or buf off 0)
+        × (get_or buf off 0 ≤ MAX_LABEL_LEN)
+        × (1 + get_or buf off 0 < rem)
+        × ValidSuffixAt buf (off + 1 + get_or buf off 0) (rem - (1 + get_or buf off 0))
+unfolding valid_name_labels
+suffix_at_pos_aux buf off zero rem h hnz = absurd (hnz h.2)
+suffix_at_pos_aux buf off (suc k) rem h hnz = (h.0, h.1, h.2, record { labels = k; valid = h.4; })
+
+suffix_at_pos : (buf : List ℕ) (off rem : ℕ)
+    → ValidSuffixAt buf off rem
+    → ¬ (get_or buf off 0 ≡ 0)
+    → (1 ≤ get_or buf off 0)
+        × (get_or buf off 0 ≤ MAX_LABEL_LEN)
+        × (1 + get_or buf off 0 < rem)
+        × ValidSuffixAt buf (off + 1 + get_or buf off 0) (rem - (1 + get_or buf off 0))
+suffix_at_pos buf off rem vs hnz = suffix_at_pos_aux buf off vs.labels rem vs.valid hnz
+
+-- Helper: transport ValidPrefixCont across a single `set` at an index >= written.
+cont_set_ge : (xs : List ℕ) (written idx v : ℕ)
+    → ValidPrefixCont xs 0 written
+    → written ≤ idx
+    → ValidPrefixCont (set xs idx v) 0 written
+cont_set_ge xs written idx v cont hge buf heq k rem hv hle =
+    cont buf (λ i hi.
+        sym (get_or-set-ne xs idx (0 + i) v 0 (λ e. omega only (e, hi, hge)))
+        ∙ heq i hi
+    ) k rem hv hle
+
+-- validate_uncompressed_name proofs
+
+pub validate_uncompressed_name-check_labels-init {𝓁} : validate_uncompressed_name-check_labels-init-goal {𝓁}
+validate_uncompressed_name-check_labels-init known =
+    ( omega
+    , omega
+    , valid_prefix_cont_init known.args.name.now 0
+    )
+
+pub validate_uncompressed_name-returns-then-b-eq0-clause-valid {𝓁} :
+    validate_uncompressed_name-returns-then-b-eq0-clause-valid-goal {𝓁}
+validate_uncompressed_name-returns-then-b-eq0-clause-valid known =
+    let name = known.args.name.now in
+    let cur = known.check_labels.cur in
+    let (cur_le, cur_le_tot, cont) = known.check_labels.invariant in
+    let b0 : get_or name (0 + cur) 0 ≡ 0 =
+        ap (λ k. get_or name k 0) (omega)
+        ∙ sym (elem_eq_get_or name cur known.element-name.value known.element-name.is)
+        ∙ known.if-b-eq0.is in
+    let hfit : 0 + cur + 1 ≤ length name =
+        omega only (known.if-cur-total_len.is, known.len-total_len.ensures.value) in
+    let vn = valid_prefix_cont_finish name 0 cur cont hfit (omega only (cur_le)) b0 in
+    ( omega
+    , omega only (cur_le)
+    , omega only (known.if-cur-total_len.is, known.len-total_len.ensures.value)
+    , vn
+    )
+
+pub validate_uncompressed_name-check_labels-preserved {𝓁} :
+    validate_uncompressed_name-check_labels-preserved-goal {𝓁}
+validate_uncompressed_name-check_labels-preserved known =
+    let name = known.args.name.now in
+    let cur = known.check_labels.cur in
+    let l = known.label_len.result in
+    let (cur_le, cur_le_tot, cont) = known.check_labels.invariant in
+    let hbyte : get_or name (0 + cur) 0 ≡ l =
+        ap (λ k. get_or name k 0) (omega)
+        ∙ sym (elem_eq_get_or name cur known.element-name.value known.element-name.is)
+        ∙ sym known.label_len.is in
+    let cont_next = valid_prefix_cont_step name name 0 cur l cont
+        (bytes_eq_slice_refl name 0 cur)
+        (omega only (known.if-b-eq0.is, known.label_len.is), omega only (known.if-b-le63.is, known.label_len.is))
+        hbyte in
+    let cur_eq : cur + 1 + l ≡ known.cur.result = omega only (known.step.is, known.cur.is) in
+    ( omega only (cur_le, known.if-step.is, known.cur.is)
+    , omega only (cur_le_tot, known.if-step-total_len.is, known.cur.is)
+    , subst (λ w. ValidPrefixCont name 0 w) cur_eq cont_next
+    )
+
+-- encode_wire_name proofs
+
+pub encode_wire_name-returns-clause-encoded {𝓁} : encode_wire_name-returns-clause-encoded-goal {𝓁}
+encode_wire_name-returns-clause-encoded known =
+    let name = known.args.name.now in
+    let pos = known.args.pos in
+    let n = known.len-n.result in
+    let (i_le, fit, len_eq, _, copied) = known.copy_name.invariant in
+    let i_eq_n : known.copy_name.i ≡ n = omega only (i_le, known.copy_name-test.is) in
+    let v_ens = known.validate_uncompressed_name.ensures.valid in
+    let vn_raw : ValidName name 0 (length name) =
+        grind only (v_ens, known.in-Ok.is, known.if-vlen-n.is, known.len-n.ensures.value) in
+    let heq : BytesEqSlice name 0 known.args.dst.new pos (length name) =
+        λ k hk.
+            let hk_i : k < known.copy_name.i = omega only (hk, known.len-n.ensures.value, i_eq_n) in
+            let idx0 : 0 + k ≡ k = omega in
+            ap (λ x. get_or name x 0) idx0
+            ∙ sym (copied k hk_i)
+            ∙ ap (λ xs. get_or xs (pos + k) 0) (sym known.end-dst) in
+    let hfit_new : pos + length name ≤ length known.args.dst.new =
+        omega only (fit, known.len-n.ensures.value, len_eq, ap length known.end-dst) in
+    let vn_dst = valid_name_transport name 0 known.args.dst.new pos (length name) vn_raw heq hfit_new in
+    ( omega only (known.len-n.ensures.value)
+    , omega only (fit, known.len-n.ensures.value)
+    , vn_raw.len_pos
+    , vn_raw.len_le
+    , vn_dst
+    , heq
+    )
+
+-- decode_name proofs
+
+pub decode_name-returns-then-start-pkt_len-clause-round_trip_uncompressed {𝓁} :
+    decode_name-returns-then-start-pkt_len-clause-round_trip_uncompressed-goal {𝓁}
+decode_name-returns-then-start-pkt_len-clause-round_trip_uncompressed known =
+    λ name_len vn hout.
+        let bnds = valid_name_labels_bounds known.args.pkt.now known.args.start vn.labels name_len vn.valid in
+        absurd (omega only (bnds.0, bnds.1, known.len-pkt_len.ensures.value, known.if-start-pkt_len.is))
+
+pub decode_name-returns-clause-round_trip_uncompressed {𝓁} :
+    decode_name-returns-clause-round_trip_uncompressed-goal {𝓁}
+decode_name-returns-clause-round_trip_uncompressed known =
+    λ name_len vn hout.
+        let bnds = valid_name_labels_bounds known.args.pkt.now known.args.start vn.labels name_len vn.valid in
+        let hwe : known.args.start + name_len ≤ known.len-pkt_len.result =
+            omega only (bnds.1, known.len-pkt_len.ensures.value) in
+        let res = known.decode_name_in_bounds.ensures.round_trip_uncompressed name_len vn hwe hout in
+        subst (λ xs. elim known.decode_name_in_bounds.result [
+            Ok d ↦ (d.wire_len ≡ name_len)
+                × (d.next_pos ≡ known.args.start + name_len)
+                × (d.jumps ≡ 0)
+                × BytesEqSlice known.args.pkt.now known.args.start xs 0 name_len
+          | Err _ ↦ ⊥
+        ]) (sym known.end-out) res
+
+-- decode_name_in_bounds proofs
+
+pub decode_name_in_bounds-decode_labels-init {𝓁} : decode_name_in_bounds-decode_labels-init-goal {𝓁}
+decode_name_in_bounds-decode_labels-init known =
+    ( omega
+    , omega
+    , sym known.len-out_cap.ensures.value
+    , omega
+    , omega
+    , λ _. (omega, known.requires.0)
+    , λ h. absurd (grind only (h))
+    , valid_prefix_cont_init known.args.out.old 0
+    , λ name_len vn hwe hout.
+        ( refl
+        , refl
+        , omega
+        , vn.len_pos
+        , subst (λ r. ValidSuffixAt known.args.pkt.now known.args.start r) (omega)
+            (record { labels = vn.labels; valid = vn.valid; })
+        , λ i hi. absurd (omega only (hi))
+        )
+    )
+
+pub decode_name_in_bounds-returns-then-out_len-ge255-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-then-out_len-ge255-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-then-out_len-ge255-clause-round_trip_uncompressed known =
+    let (ol_le, _, _, _, _, _, _, _, _) = known.decode_labels.invariant in
+    λ name_len vn hwe hout. absurd (omega only (ol_le, known.if-out_len-ge255.is))
+
+pub decode_name_in_bounds-returns-then-b-eq0-clause-valid_bounds {𝓁} :
+    decode_name_in_bounds-returns-then-b-eq0-clause-valid_bounds-goal {𝓁}
+decode_name_in_bounds-returns-then-b-eq0-clause-valid_bounds known =
+    let cur_out = known.decode_labels.out in
+    let ol = known.decode_labels.out_len in
+    let (ol_le, ol_cap, len_eq, _, jumps_le, hnj, hj, cont, _) = known.decode_labels.invariant in
+    let idx_lt : ol < length cur_out = omega only (len_eq, known.if-out_len-out_cap.is) in
+    let new_out = set cur_out ol 0 in
+    let cont_new = cont_set_ge cur_out ol ol 0 cont (omega) in
+    let hzero : get_or new_out (0 + ol) 0 ≡ 0 =
+        ap (λ k. get_or new_out k 0) (omega)
+        ∙ get_or-set_same cur_out ol 0 0 idx_lt in
+    let hfit : 0 + ol + 1 ≤ length new_out =
+        omega only (idx_lt, length-set cur_out ol 0) in
+    let vn_set = valid_prefix_cont_finish new_out 0 ol cont_new hfit (omega only (ol_le)) hzero in
+    let vn = subst (λ xs. ValidName xs 0 (ol + 1)) (sym known.end-out) vn_set in
+    let next_bnds : (known.args.start < known.if-jumped-then-b-eq0.final_next)
+            × (known.if-jumped-then-b-eq0.final_next ≤ known.args.wire_end) =
+        elim known.if-jumped-then-b-eq0.branch [
+          | inl w ↦
+              let (h1, h2) = hj w.if-jumped-then-b-eq0.is in
+              (omega only (h1, w.final_next-is), omega only (h2, w.final_next-is))
+          | inr w ↦
+              let (h1, h2) = hnj w.if-jumped-then-b-eq0.is in
+              let bnd_eq : known.if-jumped.bound ≡ known.args.wire_end =
+                  elim known.if-jumped.branch [
+                    | inl w2 ↦ absurd (grind only (w.if-jumped-then-b-eq0.is, w2.if-jumped.is))
+                    | inr w2 ↦ w2.bound-is
+                  ] in
+              ( omega only (h1, w.final_next.is, w.final_next-is)
+              , omega only (known.if-cur-bound.is, bnd_eq, w.final_next.is, w.final_next-is)
+              )
+        ] in
+    ( omega
+    , omega only (ol_le)
+    , omega only (known.if-out_len-out_cap.is, known.len-out_cap.ensures.value)
+    , next_bnds.0
+    , next_bnds.1
+    , jumps_le
+    , vn
+    )
+
+pub decode_name_in_bounds-returns-then-b-eq0-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-then-b-eq0-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-then-b-eq0-clause-round_trip_uncompressed known =
+    let pkt = known.args.pkt.now in
+    let cur_out = known.decode_labels.out in
+    let ol = known.decode_labels.out_len in
+    let (_, _, len_eq, _, _, _, _, _, inv_rt) = known.decode_labels.invariant in
+    let idx_lt : ol < length cur_out = omega only (len_eq, known.if-out_len-out_cap.is) in
+    let pkt_zero : get_or pkt known.decode_labels.cur 0 ≡ 0 =
+        sym (elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is)
+        ∙ known.if-b-eq0.is in
+    λ name_len vn hwe hout.
+        let (hjf, hj0, hcur, hol_lt, vs, heq_pre) =
+            inv_rt name_len vn hwe (omega only (hout, known.len-out_cap.ensures.value)) in
+        let rem1 = suffix_at_zero pkt known.decode_labels.cur (name_len - ol) vs pkt_zero in
+        let fn_eq : known.if-jumped-then-b-eq0.final_next ≡ known.decode_labels.cur + 1 =
+            elim known.if-jumped-then-b-eq0.branch [
+              | inl w ↦ absurd (grind only (hjf, w.if-jumped-then-b-eq0.is))
+              | inr w ↦ w.final_next-is ∙ w.final_next.is
+            ] in
+        ( omega only (hol_lt, rem1)
+        , omega only (fn_eq, hcur, hol_lt, rem1)
+        , hj0
+        , λ i hi. elim (dec_lt i ol) [
+            | yes hil ↦
+                heq_pre i hil
+                ∙ sym (get_or-set-ne cur_out ol (0 + i) 0 0 (λ e. omega only (e, hil)))
+                ∙ ap (λ xs. get_or xs (0 + i) 0) (sym known.end-out)
+            | no hge ↦
+                let i_eq : i ≡ ol = omega only (hi, hol_lt, rem1, hge) in
+                let p_idx : known.args.start + i ≡ known.decode_labels.cur = omega only (hcur, i_eq) in
+                let o_idx : 0 + i ≡ ol = omega only (i_eq) in
+                ap (λ k. get_or pkt k 0) p_idx
+                ∙ pkt_zero
+                ∙ sym (get_or-set_same cur_out ol 0 0 idx_lt)
+                ∙ ap (λ k. get_or (set cur_out ol 0) k 0) (sym o_idx)
+                ∙ ap (λ xs. get_or xs (0 + i) 0) (sym known.end-out)
+          ]
+        )
+
+pub decode_name_in_bounds-returns-then-step-bound-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-then-step-bound-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-then-step-bound-clause-round_trip_uncompressed known =
+    let pkt = known.args.pkt.now in
+    let (_, _, _, _, _, _, _, _, inv_rt) = known.decode_labels.invariant in
+    let b_eq : known.element-pkt.value ≡ get_or pkt known.decode_labels.cur 0 =
+        elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is in
+    λ name_len vn hwe hout.
+        let (hjf, _, hcur, hol_lt, vs, _) =
+            inv_rt name_len vn hwe (omega only (hout, known.len-out_cap.ensures.value)) in
+        let sp = suffix_at_pos pkt known.decode_labels.cur (name_len - known.decode_labels.out_len) vs
+            (λ hz. known.if-b-eq0.is (b_eq ∙ hz)) in
+        let bnd_eq : known.if-jumped.bound ≡ known.args.wire_end =
+            elim known.if-jumped.branch [
+              | inl w ↦ absurd (grind only (hjf, w.if-jumped.is))
+              | inr w ↦ w.bound-is
+            ] in
+        absurd (omega only (sp.2, b_eq, known.label_len.is, known.step.is, hcur, hol_lt, hwe, bnd_eq, known.if-step-bound.is))
+
+pub decode_name_in_bounds-returns-then-step-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-then-step-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-then-step-clause-round_trip_uncompressed known =
+    let pkt = known.args.pkt.now in
+    let (_, _, _, _, _, _, _, _, inv_rt) = known.decode_labels.invariant in
+    let b_eq : known.element-pkt.value ≡ get_or pkt known.decode_labels.cur 0 =
+        elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is in
+    λ name_len vn hwe hout.
+        let (_, _, _, hol_lt, vs, _) =
+            inv_rt name_len vn hwe (omega only (hout, known.len-out_cap.ensures.value)) in
+        let sp = suffix_at_pos pkt known.decode_labels.cur (name_len - known.decode_labels.out_len) vs
+            (λ hz. known.if-b-eq0.is (b_eq ∙ hz)) in
+        absurd (omega only (sp.2, b_eq, known.label_len.is, known.step.is, hol_lt, vn.len_le, known.if-step.is))
+
+pub decode_name_in_bounds-returns-then-step-out_cap-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-then-step-out_cap-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-then-step-out_cap-clause-round_trip_uncompressed known =
+    let pkt = known.args.pkt.now in
+    let (_, _, _, _, _, _, _, _, inv_rt) = known.decode_labels.invariant in
+    let b_eq : known.element-pkt.value ≡ get_or pkt known.decode_labels.cur 0 =
+        elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is in
+    λ name_len vn hwe hout.
+        let (_, _, _, hol_lt, vs, _) =
+            inv_rt name_len vn hwe (omega only (hout, known.len-out_cap.ensures.value)) in
+        let sp = suffix_at_pos pkt known.decode_labels.cur (name_len - known.decode_labels.out_len) vs
+            (λ hz. known.if-b-eq0.is (b_eq ∙ hz)) in
+        absurd (omega only (sp.2, b_eq, known.label_len.is, known.step.is, hol_lt, hout, known.len-out_cap.ensures.value, known.if-step-out_cap.is))
+
+pub decode_name_in_bounds-returns-then-bound-lt2-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-then-bound-lt2-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-then-bound-lt2-clause-round_trip_uncompressed known =
+    let pkt = known.args.pkt.now in
+    let (_, _, _, _, _, _, _, _, inv_rt) = known.decode_labels.invariant in
+    let b_eq : known.element-pkt.value ≡ get_or pkt known.decode_labels.cur 0 =
+        elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is in
+    λ name_len vn hwe hout.
+        let (_, _, _, _, vs, _) =
+            inv_rt name_len vn hwe (omega only (hout, known.len-out_cap.ensures.value)) in
+        let hle63 = suffix_byte_le63 pkt known.decode_labels.cur (name_len - known.decode_labels.out_len) vs in
+        absurd (omega only (hle63, b_eq, known.if-b-le63.is))
+
+pub decode_name_in_bounds-returns-then-ptr-pkt_len-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-then-ptr-pkt_len-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-then-ptr-pkt_len-clause-round_trip_uncompressed known =
+    let pkt = known.args.pkt.now in
+    let (_, _, _, _, _, _, _, _, inv_rt) = known.decode_labels.invariant in
+    let b_eq : known.element-pkt.value ≡ get_or pkt known.decode_labels.cur 0 =
+        elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is in
+    λ name_len vn hwe hout.
+        let (_, _, _, _, vs, _) =
+            inv_rt name_len vn hwe (omega only (hout, known.len-out_cap.ensures.value)) in
+        let hle63 = suffix_byte_le63 pkt known.decode_labels.cur (name_len - known.decode_labels.out_len) vs in
+        absurd (omega only (hle63, b_eq, known.if-b-le63.is))
+
+pub decode_name_in_bounds-returns-else-b-ge192-clause-round_trip_uncompressed {𝓁} :
+    decode_name_in_bounds-returns-else-b-ge192-clause-round_trip_uncompressed-goal {𝓁}
+decode_name_in_bounds-returns-else-b-ge192-clause-round_trip_uncompressed known =
+    let pkt = known.args.pkt.now in
+    let (_, _, _, _, _, _, _, _, inv_rt) = known.decode_labels.invariant in
+    let b_eq : known.element-pkt.value ≡ get_or pkt known.decode_labels.cur 0 =
+        elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is in
+    λ name_len vn hwe hout.
+        let (_, _, _, _, vs, _) =
+            inv_rt name_len vn hwe (omega only (hout, known.len-out_cap.ensures.value)) in
+        let hle63 = suffix_byte_le63 pkt known.decode_labels.cur (name_len - known.decode_labels.out_len) vs in
+        absurd (omega only (hle63, b_eq, known.if-b-le63.is))
+
+pub decode_name_in_bounds-decode_labels-preserved {𝓁} : decode_name_in_bounds-decode_labels-preserved-goal {𝓁}
+decode_name_in_bounds-decode_labels-preserved known =
+    let pkt = known.args.pkt.now in
+    let (ol_le, ol_cap, len_eq, pl_le, jumps_le, hnj, hj, cont, inv_rt) = known.decode_labels.invariant in
+    let b_eq : known.element-pkt.value ≡ get_or pkt known.decode_labels.cur 0 =
+        elem_eq_get_or pkt known.decode_labels.cur known.element-pkt.value known.element-pkt.is in
+    elim known.if-b-le63.branch [
+      | inl w ↦
+          let (ci_le, _, _, clen_eq, c_cont, c_len_byte, c_copied, c_rt_pre) = w.copy_label.invariant in
+          let ci_eq : w.copy_label.i ≡ w.label_len.result = omega only (ci_le, w.copy_label-test.is) in
+          let l = w.label_len.result in
+          let ol = known.decode_labels.out_len in
+          let cur = known.decode_labels.cur in
+          let new_out = w.copy_label.out in
+          let cont_next_raw = valid_prefix_cont_step new_out new_out 0 ol l c_cont
+              (bytes_eq_slice_refl new_out 0 ol)
+              (omega only (known.if-b-eq0.is, w.label_len.is), omega only (w.if-b-le63.is, w.label_len.is))
+              (ap (λ k. get_or new_out k 0) (omega) ∙ c_len_byte) in
+          let new_ol_eq : ol + 1 + l ≡ known.if-b-le63.out_len =
+              omega only (w.step.is, w.out_len.is, w.out_len-is) in
+          let cont_next : ValidPrefixCont known.if-b-le63.out 0 known.if-b-le63.out_len =
+              subst (λ xs. ValidPrefixCont xs 0 known.if-b-le63.out_len) (sym w.out-is)
+                (subst (λ n. ValidPrefixCont new_out 0 n) new_ol_eq cont_next_raw) in
+          ( omega only (ol_le, w.if-step.is, w.out_len.is, w.out_len-is)
+          , omega only (ol_cap, w.if-step-out_cap.is, w.out_len.is, w.out_len-is)
+          , ap length w.out-is ∙ clen_eq
+          , omega only (pl_le, w.ptr_limit-is)
+          , omega only (jumps_le, w.jumps-is)
+          , λ hnf.
+              let hjf : known.decode_labels.jumped ≡ false = sym w.jumped-is ∙ hnf in
+              let (h1, h2) = hnj hjf in
+              let bnd_eq : known.if-jumped.bound ≡ known.args.wire_end =
+                  elim known.if-jumped.branch [
+                    | inl w2 ↦ absurd (grind only (hjf, w2.if-jumped.is))
+                    | inr w2 ↦ w2.bound-is
+                  ] in
+              ( omega only (h1, w.cur.is, w.cur-is)
+              , omega only (h2, w.if-step-bound.is, bnd_eq, w.cur.is, w.cur-is)
+              )
+          , λ hjt.
+              let hj_old : known.decode_labels.jumped ≡ true = sym w.jumped-is ∙ hjt in
+              let (h1, h2) = hj hj_old in
+              (omega only (h1, w.next_pos-is), omega only (h2, w.next_pos-is))
+          , cont_next
+          , λ name_len vn hwe hout.
+              let (hjf, hj0, hcur, hol_lt, vs, _) = inv_rt name_len vn hwe hout in
+              let pre_eq = c_rt_pre name_len vn hwe hout in
+              let sp = suffix_at_pos pkt cur (name_len - ol) vs (λ hz. known.if-b-eq0.is (b_eq ∙ hz)) in
+              let cur_eq_pkt : cur + 1 + get_or pkt cur 0 ≡ known.if-b-le63.cur =
+                  omega only (b_eq, w.label_len.is, w.step.is, w.cur.is, w.cur-is) in
+              let rem_eq_pkt : (name_len - ol) - (1 + get_or pkt cur 0) ≡ name_len - known.if-b-le63.out_len =
+                  omega only (b_eq, w.label_len.is, w.step.is, w.out_len.is, w.out_len-is) in
+              let vs_next : ValidSuffixAt pkt known.if-b-le63.cur (name_len - known.if-b-le63.out_len) =
+                  subst (λ c. ValidSuffixAt pkt c (name_len - known.if-b-le63.out_len)) cur_eq_pkt
+                    (subst (λ r. ValidSuffixAt pkt (cur + 1 + get_or pkt cur 0) r) rem_eq_pkt sp.3) in
+              ( w.jumped-is ∙ hjf
+              , omega only (w.jumps-is, hj0)
+              , omega only (hcur, w.cur.is, w.cur-is, w.out_len.is, w.out_len-is)
+              , omega only (sp.2, b_eq, w.label_len.is, w.step.is, w.out_len.is, w.out_len-is, hol_lt)
+              , vs_next
+              , λ k hk. elim (dec_lt k ol) [
+                  | yes hkol ↦
+                      pre_eq k hkol
+                      ∙ ap (λ xs. get_or xs (0 + k) 0) (sym w.out-is)
+                  | no hkge ↦ elim (dec_lt ol k) [
+                      | yes hgt ↦
+                          let idx = k - (ol + 1) in
+                          let hidx : idx < w.copy_label.i =
+                              omega only (hk, hgt, ci_eq, w.step.is, w.out_len.is, w.out_len-is) in
+                          let p_eq : known.args.start + k ≡ cur + 1 + idx = omega only (hcur, hgt) in
+                          let o_eq : ol + 1 + idx ≡ 0 + k = omega only (hgt) in
+                          ap (λ x. get_or pkt x 0) p_eq
+                          ∙ sym (c_copied idx hidx)
+                          ∙ ap (λ x. get_or new_out x 0) o_eq
+                          ∙ ap (λ xs. get_or xs (0 + k) 0) (sym w.out-is)
+                      | no hle ↦
+                          let k_eq : k ≡ ol = omega only (hkge, hle) in
+                          let p_eq : known.args.start + k ≡ cur = omega only (hcur, k_eq) in
+                          let o_eq : 0 + k ≡ ol = omega only (k_eq) in
+                          ap (λ x. get_or pkt x 0) p_eq
+                          ∙ sym b_eq
+                          ∙ sym w.label_len.is
+                          ∙ sym c_len_byte
+                          ∙ ap (λ x. get_or new_out x 0) (sym o_eq)
+                          ∙ ap (λ xs. get_or xs (0 + k) 0) (sym w.out-is)
+                    ]
+                ]
+              )
+          )
+      | inr w ↦
+          ( omega only (ol_le, w.out_len-is)
+          , omega only (ol_cap, w.out_len-is)
+          , ap length w.out-is ∙ len_eq
+          , omega only (w.if-ptr-ptr_limit.is, pl_le, w.ptr_limit-is)
+          , omega only (w.if-jumps-ge128.is, w.jumps.is, w.jumps-is)
+          , λ hnf.
+              elim w.if-not-jumped.branch [
+                | inl w2 ↦ absurd (grind only (hnf, w.jumped-is, w2.jumped-is))
+                | inr w2 ↦ absurd (grind only (hnf, w.jumped-is, w2.jumped-is, w2.if-not-jumped.is))
+              ]
+          , λ hjt.
+              elim w.if-not-jumped.branch [
+                | inl w2 ↦
+                    let (h1, h2) = hnj w2.if-not-jumped.is in
+                    let bnd_eq : known.if-jumped.bound ≡ known.args.wire_end =
+                        elim known.if-jumped.branch [
+                          | inl w3 ↦ absurd (grind only (w2.if-not-jumped.is, w3.if-jumped.is))
+                          | inr w3 ↦ w3.bound-is
+                        ] in
+                    ( omega only (h1, w2.next_pos.is, w2.next_pos-is, w.next_pos-is)
+                    , omega only (w.if-bound-lt2.is, bnd_eq, w2.next_pos.is, w2.next_pos-is, w.next_pos-is)
+                    )
+                | inr w2 ↦
+                    let (h1, h2) = hj w2.if-not-jumped.is in
+                    ( omega only (h1, w2.next_pos-is, w.next_pos-is)
+                    , omega only (h2, w2.next_pos-is, w.next_pos-is)
+                    )
+              ]
+          , subst (λ xs. ValidPrefixCont xs 0 known.if-b-le63.out_len) (sym w.out-is)
+              (subst (λ n. ValidPrefixCont known.decode_labels.out 0 n) (sym w.out_len-is) cont)
+          , λ name_len vn hwe hout.
+              let (_, _, _, _, vs, _) = inv_rt name_len vn hwe hout in
+              let hle63 = suffix_byte_le63 pkt known.decode_labels.cur (name_len - known.decode_labels.out_len) vs in
+              absurd (omega only (hle63, b_eq, w.if-b-le63.is))
+          )
+    ]
